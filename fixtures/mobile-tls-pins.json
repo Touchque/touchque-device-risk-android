@@ -1,0 +1,53 @@
+{
+  "description": "TLS pins of the Touchque mobile SDKs (touchque-ios and touchque-android). A connection to touchque.com, or to any of its subdomains at any depth, must chain to one of these root keys: the SHA-256 of the key's SubjectPublicKeyInfo (DER), base64. They are the Let's Encrypt (ISRG) roots and the Google Trust Services roots; Touchque only moves its certificates between these two CAs. A pin is a key, so the self-signed and the cross-signed certificates of a root match the same pin. Both SDKs pin exactly this set, and their tests assert that the code and this file name the same keys. A baseURL outside touchque.com uses the system's trust only. Each value was recomputed with openssl from the official certificates at https://letsencrypt.org/certificates/ and https://pki.goog/repository/.",
+  "hosts": ["touchque.com", "**.touchque.com"],
+  "hostsDescription": "touchque.com and every subdomain at any depth. \"**.touchque.com\" is the OkHttp CertificatePinner pattern for any depth; it also matches touchque.com itself. Hosts are compared in lowercase: the SDKs lowercase the baseURL once, at configure.",
+  "hostExamples": {
+    "pinned": ["touchque.com", "api.touchque.com", "eu.api.touchque.com"],
+    "notPinned": ["example.com", "nottouchque.com", "touchque.com.example.com", "touchque.co"]
+  },
+  "pins": [
+    {
+      "name": "ISRG Root X1",
+      "subject": "CN=ISRG Root X1,O=Internet Security Research Group,C=US",
+      "keyType": "RSA-4096",
+      "spkiSha256": "C5+lpZ7tcVwmwQIMcRtPbsQtWLABXhQzejna0wHFr8M=",
+      "certificate": "https://letsencrypt.org/certs/isrgrootx1.pem"
+    },
+    {
+      "name": "ISRG Root X2",
+      "subject": "CN=ISRG Root X2,O=Internet Security Research Group,C=US",
+      "keyType": "EC P-384",
+      "spkiSha256": "diGVwiVYbubAI3RW4hB9xU8e/CH2GnkuvVFZE8zmgzI=",
+      "certificate": "https://letsencrypt.org/certs/isrg-root-x2.pem"
+    },
+    {
+      "name": "ISRG Root YE",
+      "subject": "CN=Root YE,O=ISRG,C=US",
+      "keyType": "EC P-384",
+      "spkiSha256": "sCkq5UWXjg+7mKu9lMhhYF5bGLsy7VI/UNW3tccdR7w=",
+      "certificate": "https://letsencrypt.org/certs/gen-y/root-ye.pem"
+    },
+    {
+      "name": "ISRG Root YR",
+      "subject": "CN=Root YR,O=ISRG,C=US",
+      "keyType": "RSA-4096",
+      "spkiSha256": "fk6IOKit1ild5647BH06ujSIq5XbCgqlbYl6ANhhi88=",
+      "certificate": "https://letsencrypt.org/certs/gen-y/root-yr.pem"
+    },
+    {
+      "name": "GTS Root R1",
+      "subject": "CN=GTS Root R1,O=Google Trust Services LLC,C=US",
+      "keyType": "RSA-4096",
+      "spkiSha256": "hxqRlPTu1bMS/0DITB1SSu0vd4u/8l8TjPgfaAp63Gc=",
+      "certificate": "https://i.pki.goog/r1.pem"
+    },
+    {
+      "name": "GTS Root R4",
+      "subject": "CN=GTS Root R4,O=Google Trust Services LLC,C=US",
+      "keyType": "EC P-384",
+      "spkiSha256": "mEflZT5enoR1FuXLgYYGqnVEoZvmf9c2bVBpiOjYQ0c=",
+      "certificate": "https://i.pki.goog/r4.pem"
+    }
+  ]
+}

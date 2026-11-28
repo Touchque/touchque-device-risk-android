@@ -1,0 +1,417 @@
+{
+  "description": "Golden vectors for Touchque Device Risk in phone apps (iOS and Android SDKs). Generated with Node crypto only; every key and random value is a fixed throw-away value, never used in production. The SDKs must reproduce every value byte for byte.",
+  "encoding": {
+    "hex": "lowercase, no separators",
+    "b64url": "base64url (RFC 4648 section 5) without padding",
+    "text": "UTF-8",
+    "json": "Bodies and reports are canonical JSON: the keys of every object in lexicographic (code point) order, no whitespace, \"/\" not escaped, integral numbers without a fraction (3, not 3.0), other numbers in their shortest round-trip form (2.625). The server parses any valid JSON; this form exists so the vectors are byte for byte.",
+    "signatures": "ECDSA P-256 with SHA-256. The signatures here are deterministic (RFC 6979) so the file is reproducible; the SDKs sign with random nonces, so their tests verify these signatures and check their own signatures with the public key, and reproduce every message and digest byte for byte."
+  },
+  "testEnvironment": {
+    "note": "A test master key, a test workspace and a test address: the challenge values below verify on Touchque's server with these, at a time within two minutes after their issued second.",
+    "masterKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "integrationId": "int-mobile-vectors",
+    "siteKey": "tqpk_nnRP83QTbpXlbRdJCQuKg8_8bGtKPurQ",
+    "ip": "203.0.113.7",
+    "challenges": {
+      "iosAttest": {
+        "name": "ios-attest",
+        "issued": 1795683600,
+        "rand": "APkzYChHupKl9sN5CG5EGg",
+        "ch": "ch1.1795683600.APkzYChHupKl9sN5CG5EGg.nYAktSCZQ6dptIFYDOvtgA"
+      },
+      "androidAttest": {
+        "name": "android-attest",
+        "issued": 1795683600,
+        "rand": "rNcIytK4Wb_T1IJQgX91lw",
+        "ch": "ch1.1795683600.rNcIytK4Wb_T1IJQgX91lw.2uZguqmc9PmCj-7uHq3jjQ"
+      },
+      "iosReport": {
+        "name": "ios-report",
+        "issued": 1795683630,
+        "rand": "C4hfvUpY7EINETkTcfalmg",
+        "ch": "ch1.1795683630.C4hfvUpY7EINETkTcfalmg.376B8Vc4fKK5YVUGRPUlmA"
+      },
+      "androidReport": {
+        "name": "android-report",
+        "issued": 1795683630,
+        "rand": "XNsPApEXK_TuAXK8uc1sZw",
+        "ch": "ch1.1795683630.XNsPApEXK_TuAXK8uc1sZw.yJcK2TbveFJrB6VPbRxtpw"
+      }
+    }
+  },
+  "reportKey": {
+    "note": "A throw-away stand-in for Touchque's report key. kid = the first 8 hex of SHA-256 of its SPKI (as Touchque's server names a report key). pkcs8B64url is its private key (PKCS#8, base64url).",
+    "kid": "7fa9ae05",
+    "privateScalarHex": "f2fd2b5dda94dcda9db2caa812f05ce1260b9293de1baeceb75d4243f3a0d5da",
+    "pkcs8B64url": "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg8v0rXdqU3NqdssqoEvBc4SYLkpPeG67Ot11CQ_Og1dqhRANCAAQ2UPeJ7nk4LabCwvACNWyLEEDJ5Q5GBH2LurvCHaHX1jMM4BpfkM27JX81RZAef4sbTnv66U5DNBQZBYtAO65D",
+    "spkiB64url": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAENlD3ie55OC2mwsLwAjVsixBAyeUORgR9i7q7wh2h19YzDOAaX5DNuyV_NUWQHn-LG057-ulOQzQUGQWLQDuuQw",
+    "publicX963B64url": "BDZQ94nueTgtpsLC8AI1bIsQQMnlDkYEfYu6u8IdodfWMwzgGl-QzbslfzVFkB5_ixtOe_rpTkM0FBkFi0A7rkM",
+    "jwk": {
+      "kty": "EC",
+      "crv": "P-256",
+      "x": "NlD3ie55OC2mwsLwAjVsixBAyeUORgR9i7q7wh2h19Y",
+      "y": "MwzgGl-QzbslfzVFkB5_ixtOe_rpTkM0FBkFi0A7rkM"
+    }
+  },
+  "productionReportKey": {
+    "note": "The real report key the SDKs embed (public half only), the same as the browser SDK @touchque/device-risk 3.2.0 embeds.",
+    "kid": "9d8a2f55",
+    "jwk": {
+      "kty": "EC",
+      "crv": "P-256",
+      "x": "QXrbInfJL8yPadD1kbcSDFajSop7_-DoK7oTbEO5sGU",
+      "y": "LqIO9D9uliBoFiR1kLk_1hT3eKvoFQqqkhydzFAkM5Y"
+    },
+    "publicX963B64url": "BEF62yJ3yS_Mj2nQ9ZG3EgxWo0qKe__g6Cu6E2xDubBlLqIO9D9uliBoFiR1kLk_1hT3eKvoFQqqkhydzFAkM5Y"
+  },
+  "envelope": {
+    "format": "tqe1.<kid>.<b64url ephemeral public X9.63, 65 bytes>.<b64url iv, 12 bytes>.<b64url ciphertext || 16-byte tag>",
+    "steps": "shared = ECDH(ephemeral private, report public); aesKey = HKDF-SHA256(ikm shared, salt = ephemeral public X9.63 (65 bytes), info \"touchque-device-report:v1\", 32 bytes); AES-256-GCM(aesKey, iv, AAD \"tqe1.<kid>\", plaintext = the report JSON).",
+    "info": "touchque-device-report:v1",
+    "cases": [
+      {
+        "name": "iOS report",
+        "plaintext": "{\"body\":\"{\\\"aud\\\":\\\"ios-app:com.example.shop\\\",\\\"ch\\\":\\\"ch1.1795683630.C4hfvUpY7EINETkTcfalmg.376B8Vc4fKK5YVUGRPUlmA\\\",\\\"iat\\\":1795683631,\\\"ms\\\":41,\\\"nonce\\\":\\\"UTcHUiIfbku8D1F5r2bUMg\\\",\\\"p\\\":\\\"sign_in\\\",\\\"pl\\\":\\\"ios\\\",\\\"s\\\":{\\\"app\\\":[\\\"screen_captured\\\"]},\\\"sid\\\":\\\"tq2_7ea2f8cbf92f21c2f01e9a6011acfb74\\\",\\\"t\\\":{\\\"br\\\":\\\"App\\\",\\\"bv\\\":0,\\\"dpr\\\":3,\\\"lang\\\":[\\\"tr-TR\\\",\\\"en-US\\\"],\\\"os\\\":\\\"iOS\\\",\\\"pf\\\":\\\"phone\\\",\\\"scr\\\":\\\"393x852\\\",\\\"tp\\\":5,\\\"tz\\\":\\\"Europe/Istanbul\\\",\\\"tzo\\\":-180},\\\"tv\\\":\\\"1.0.0\\\",\\\"v\\\":1}\",\"seal\":{\"aud\":\"ios-app:com.example.shop\",\"iat\":1795683631,\"jwk\":{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"RE3MOy9FH3KH35TRDAdTfMNIIT5aRL8zFGWWdrc-a3o\",\"y\":\"sCNczOfA4CjRmcJ1UiW12GBt2qH3gmniiKGgi1VjBR8\"},\"nonce\":\"UTcHUiIfbku8D1F5r2bUMg\",\"sig\":\"h5V9ktNZuk2U88q0pCbAVm4BbL6pZwGSTRvg2LZc9AMbPXDcXZof5Ic5_7WpQydIQv0CVV6sBl98H9uIj9RQgQ\"},\"v\":1}",
+        "ephemeralPrivateScalarHex": "e1a55f3ebfec310dfe0d2795eaef0207566d713bcc7df9618cb27705697f04d4",
+        "ephemeralPublicX963B64url": "BB1zhrfnrjh3PlmyR1BkGcXfzXdX7Wssf_NTCEs5_WwBrT2fF6gdgDs7HTSjdbEDUBzCCrvQlr1iDP-gdr3lb2U",
+        "ivB64url": "46ISnbtYPMy-67TE",
+        "ivHex": "e3a2129dbb583cccbeebb4c4",
+        "aad": "tqe1.7fa9ae05",
+        "sharedSecretHex": "42d94226ae07f8e86abc3083f1cd3973d8622ab447bfca5cffe34d878fe29771",
+        "aesKeyHex": "3b67e389d8d1cf2171032002feef6ebcb00199921aa16f591b19544b9866ccf9",
+        "ciphertextHex": "d2bcdb90614b7e54742e5bc53c820b001903efc9b8fde315e5f17739520b51cb84561659b6f140088122dfcf05f4804bae25d50558c84866892bb524baafd792902653247f37ec887022b8129ff7875e2c82ebfddf7f62c0e5e75a4f3323aa2ac22c616cdb4f850e3d7f1656bc95443019c241d0cca421009888b7c8a05f432184a220522ef0114af35d6808ba45d9171b48f63301c1488a775ed3dd02bb6bc8c73d24aef8bc92becc55605d6fc8cf470d27ec8184ac4622d7c0ac52c030dcf037d62a7d8ed0225282a10324b022b04658e55fb85a5b70e156b70006810ffbfb74171e3fc026a38fe746f7113934d0033c6eec15226a423298c225a1fc446ea743fd81a82da677474fcd8bd17965a226fbf26174ae08f389c262bebaf53d7dddeca7067b83d0a6e22d8afa333ffeb9ceb2d64a5aab3399f2ace3d36a5a57c579edc71bc70516f21684dfbc807c36d063ec60648aa92dcbd6c43be4c49c9a07bdc7ed2abbc49c32499cd95b1f334ee4cdc419ce49db131a94bc4eaab411535676ed3c4e0c8506b44bb64640c9dbace38bdcc427c1bc37f9506c84fd4dc4690619f9e9addc23bee0a68c7eed0d96fda41cfc55523bd6cc1b3bcdbd57b43aa10fdfb701b91c22a6ede8910745aeb43e515509c27816e97719fb194037ba2d809725c96bc1fcde289c50a4ccf04cd626148670ec0337997a67827e6942fce216ac68a6547ba81684ced14bdfa04a933283437f001c8372d62afc65779d5d71b5390edf48a107d5f909e857214fff58e3ac19acf9f5dd47e6924510abfc864009f1291e804e5f638880230bd24609ad8fef8d546c72d74ad45504384c4220b3a96a232377ea9ac042d21d0c9fe23c226017d76f4c8003c9a36b3162933d35318e9ddabe5efb52df05ac93683922a692a48d7c85cccea3b84f86c718113c26f529c5b8a4a7dc1841d83b6f90e908a884f1721287ac0b6d199ffff802cf227170851d1552413e38243975a3a6e6a46225d83336086a167a762d63a35c3765b72289044bb06ee82f35ed956504dd07f15431667335e9ed4c1ed117a9e3a3e451a9bf2de34a35da62ef7f974a4d4af4f53c9687f0dc7b0e21391179249356f454d7909bbe56a8188cb67298552a67aec39a162ae8c6e4768dcd6361009add99e4f7243459",
+        "tagHex": "c3484ac5230db3a8ac08d1225ecb8b84",
+        "tqe1": "tqe1.7fa9ae05.BB1zhrfnrjh3PlmyR1BkGcXfzXdX7Wssf_NTCEs5_WwBrT2fF6gdgDs7HTSjdbEDUBzCCrvQlr1iDP-gdr3lb2U.46ISnbtYPMy-67TE.0rzbkGFLflR0LlvFPIILABkD78m4_eMV5fF3OVILUcuEVhZZtvFACIEi388F9IBLriXVBVjISGaJK7Ukuq_XkpAmUyR_N-yIcCK4Ep_3h14sguv9339iwOXnWk8zI6oqwixhbNtPhQ49fxZWvJVEMBnCQdDMpCEAmIi3yKBfQyGEoiBSLvARSvNdaAi6RdkXG0j2MwHBSIp3XtPdArtryMc9JK74vJK-zFVgXW_Iz0cNJ-yBhKxGItfArFLAMNzwN9YqfY7QIlKCoQMksCKwRljlX7haW3DhVrcABoEP-_t0Fx4_wCajj-dG9xE5NNADPG7sFSJqQjKYwiWh_ERup0P9gagtpndHT82L0Xlloib78mF0rgjzicJivrr1PX3d7KcGe4PQpuItivozP_65zrLWSlqrM5nyrOPTalpXxXntxxvHBRbyFoTfvIB8NtBj7GBkiqkty9bEO-TEnJoHvcftKrvEnDJJnNlbHzNO5M3EGc5J2xMalLxOqrQRU1Z27TxODIUGtEu2RkDJ26zji9zEJ8G8N_lQbIT9TcRpBhn56a3cI77gpox-7Q2W_aQc_FVSO9bMGzvNvVe0OqEP37cBuRwipu3okQdFrrQ-UVUJwngW6XcZ-xlAN7otgJclyWvB_N4onFCkzPBM1iYUhnDsAzeZemeCfmlC_OIWrGimVHuoFoTO0UvfoEqTMoNDfwAcg3LWKvxld51dcbU5Dt9IoQfV-QnoVyFP_1jjrBms-fXdR-aSRRCr_IZACfEpHoBOX2OIgCML0kYJrY_vjVRsctdK1FUEOExCILOpaiMjd-qawELSHQyf4jwiYBfXb0yAA8mjazFikz01MY6d2r5e-1LfBayTaDkippKkjXyFzM6juE-GxxgRPCb1KcW4pKfcGEHYO2-Q6QiohPFyEoesC20Zn__4As8icXCFHRVSQT44JDl1o6bmpGIl2DM2CGoWenYtY6NcN2W3IokES7Bu6C817ZVlBN0H8VQxZnM16e1MHtEXqeOj5FGpvy3jSjXaYu9_l0pNSvT1PJaH8Nx7DiE5EXkkk1b0VNeQm75WqBiMtnKYVSpnrsOaFiroxuR2jc1jYQCa3Znk9yQ0WcNISsUjDbOorAjRIl7Li4Q"
+      },
+      {
+        "name": "Android report",
+        "plaintext": "{\"body\":\"{\\\"aid\\\":\\\"and:5f2c1e9a7b3d4c60\\\",\\\"aud\\\":\\\"android-app:com.example.shop\\\",\\\"ch\\\":\\\"ch1.1795683630.XNsPApEXK_TuAXK8uc1sZw.yJcK2TbveFJrB6VPbRxtpw\\\",\\\"iat\\\":1795683631,\\\"ms\\\":58,\\\"nonce\\\":\\\"T-gpAGAnDSHy2_q3Ht83Eg\\\",\\\"p\\\":\\\"sign_up\\\",\\\"pl\\\":\\\"android\\\",\\\"s\\\":{\\\"app\\\":[\\\"adb\\\",\\\"dev_options\\\",\\\"vpn\\\"]},\\\"sid\\\":\\\"tq2_834c5fd085d2bd830a803f181dfc6baa\\\",\\\"t\\\":{\\\"br\\\":\\\"App\\\",\\\"bv\\\":0,\\\"dpr\\\":2.625,\\\"lang\\\":[\\\"tr-TR\\\"],\\\"os\\\":\\\"Android\\\",\\\"pf\\\":\\\"phone\\\",\\\"scr\\\":\\\"412x915\\\",\\\"tp\\\":5,\\\"tz\\\":\\\"Europe/Istanbul\\\",\\\"tzo\\\":-180},\\\"tv\\\":\\\"1.0.0\\\",\\\"v\\\":1}\",\"seal\":{\"aud\":\"android-app:com.example.shop\",\"iat\":1795683631,\"jwk\":{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"Ei8tSSiNQR-Jr3W4SdL0b6i1y4C74LOfELsXdB_s7l4\",\"y\":\"xnekWlBv9gd3e4OvowBADNcZ_Aa6a8_oV27DxyD-tW4\"},\"nonce\":\"T-gpAGAnDSHy2_q3Ht83Eg\",\"sig\":\"JxYDwjyW-KPI7TO0tp5tPtJwkKnntz8QcvV795y3KeOok4TSmgPNCW_dhpS43vqurdxzN1VN5iqfyAvxN60jiA\"},\"v\":1}",
+        "ephemeralPrivateScalarHex": "9394a29534d195854f7b5e4aca837330cd444b6ee9d65ea0c2d9e3ec5103dc73",
+        "ephemeralPublicX963B64url": "BLPk9vsOPPo1QsBzeoRvGhTQhjS3xUGBob8s74qFbkZ5z7hz0H5GtIOeUBt7-t2yl0znwF03FLFGqFZQg8Vk7PM",
+        "ivB64url": "Ej9EfokOvY_9aBYx",
+        "ivHex": "123f447e890ebd8ffd681631",
+        "aad": "tqe1.7fa9ae05",
+        "sharedSecretHex": "c29cf246cbc787e4803f067b9c8d18fb0a13a0c9f6634c8f2abd6390da911c86",
+        "aesKeyHex": "147d658d135ab972857fb460c915ee4c6822fedd335a46480223265e9416f2d2",
+        "ciphertextHex": "0fe8a08f18b9f96018e321264be2c93e5fbeaca765d0aa1f902c5ccb28d684142661c95f237a70fef22c2b3174e044acf2857f5377775a1d91c68b6533c40949ad1cd7e041a9a12c538cadf7c9136d38b888974091e0c73c820869dfe609b2d01ef11f0e9c31784d42593a0e238b6dba084d2eb6748154d106843c78e2b647ab4e803398346555921f08812a9234a31dbc3060481e5bdc8119d1c488bd8eb56e74fee5629da7a163403e7b33aa3d599e8adb548622ef97a7547f4a709fe7fec7a5352c84834df08ca77d5c811feb4d7806fbdab7fa5fb9f482bf662922d719b9e90af964f69d7fa58c657dc7ea945a77276ac5d280423b6da309c400eeb3d15c15b29b756bb0aabd960dc7fce2fdc8f256f1d9cfb4b0a03d2daf7252b0546b49df54a83e4a7fad165f4ec07a141d62b2bc4384addbf9086649a4bace5aa0b79bc7a2751539d8d58c9cf91ad0787abb4712b0bd6e6fd87da644f00c6bad72eab56a7b84c36a9a0696f11745c61a4c41f4890617a66e4bc0e600d0469d9c21dca1a81897c7530c54aa99a3bf9b331d459347613bdbc5490eb5eaa7a993795731fac9ae44cd99cbe99911f5bea9ffd3aed2744b3569b9a35a9b30a9408d668f36bef818ef2bb0c716bc266d8878fd5f8cff09467826b5a2a8fc9ebc53db160d90435d014f5a428c085659b8dd9b25d626e381aa62f58d632c3c75338799399cbf76179bf21e17671a7816b02d27e289959db76fd512132843a77d7d61683983331309747507ccbc2a51d81052b5c8bf1e0debf454daaad6c467db3abb30129d533e27e8628b4c2830077ffc5e2c800246be84e7c9e51e5157104c3fd1f163c08e757aa551ee643ac8304e3d8f1036d97f7eec598f32d13f6171484f11df1eec511b9d9463020af07e0345374f1f279d3ca22e9faf68ccc3c503c77e7d7117c254396b813a8f1607c85412c0ee1f5c0ad158b26c50f57e28f9d81bf00b77dddf4fdda4425bcf1ed3e1bddf24fa1f5cd970a3f4c2f7e9370a5378f7c8990271568b40ced9dec05df8f6da966bed34422a9e346b1c9cbfad4b9356f2df3c0131099713eb7912d4a9bb49083a22d19fa5280dee54c87caddfb69d095215db71cc22f37b4e83b6f09c8018a85ad612f7d27fdeb733b6c9b9dd6bb5e81fbd9cd16a3fc106bf399ea1ada26a6291a71d2651f9f021a7738249086a5aa4162c1b54e0b025cf62a5b0b0d7555a00c79d2f4bd0ea7518c6638bf8c9d12b",
+        "tagHex": "cb74901961b088f324884de322a86b86",
+        "tqe1": "tqe1.7fa9ae05.BLPk9vsOPPo1QsBzeoRvGhTQhjS3xUGBob8s74qFbkZ5z7hz0H5GtIOeUBt7-t2yl0znwF03FLFGqFZQg8Vk7PM.Ej9EfokOvY_9aBYx.D-igjxi5-WAY4yEmS-LJPl--rKdl0KofkCxcyyjWhBQmYclfI3pw_vIsKzF04ESs8oV_U3d3Wh2RxotlM8QJSa0c1-BBqaEsU4yt98kTbTi4iJdAkeDHPIIIad_mCbLQHvEfDpwxeE1CWToOI4ttughNLrZ0gVTRBoQ8eOK2R6tOgDOYNGVVkh8IgSqSNKMdvDBgSB5b3IEZ0cSIvY61bnT-5WKdp6FjQD57M6o9WZ6K21SGIu-Xp1R_SnCf5_7HpTUshINN8IynfVyBH-tNeAb72rf6X7n0gr9mKSLXGbnpCvlk9p1_pYxlfcfqlFp3J2rF0oBCO22jCcQA7rPRXBWym3VrsKq9lg3H_OL9yPJW8dnPtLCgPS2vclKwVGtJ31SoPkp_rRZfTsB6FB1isrxDhK3b-QhmSaS6zlqgt5vHonUVOdjVjJz5GtB4ertHErC9bm_YfaZE8AxrrXLqtWp7hMNqmgaW8RdFxhpMQfSJBhembkvA5gDQRp2cIdyhqBiXx1MMVKqZo7-bMx1Fk0dhO9vFSQ616qepk3lXMfrJrkTNmcvpmRH1vqn_067SdEs1abmjWpswqUCNZo82vvgY7yuwxxa8Jm2IeP1fjP8JRngmtaKo_J68U9sWDZBDXQFPWkKMCFZZuN2bJdYm44GqYvWNYyw8dTOHmTmcv3YXm_IeF2caeBawLSfiiZWdt2_VEhMoQ6d9fWFoOYMzEwl0dQfMvCpR2BBStci_Hg3r9FTaqtbEZ9s6uzASnVM-J-hii0woMAd__F4sgAJGvoTnyeUeUVcQTD_R8WPAjnV6pVHuZDrIME49jxA22X9-7FmPMtE_YXFITxHfHuxRG52UYwIK8H4DRTdPHyedPKIun69ozMPFA8d-fXEXwlQ5a4E6jxYHyFQSwO4fXArRWLJsUPV-KPnYG_ALd93fT92kQlvPHtPhvd8k-h9c2XCj9ML36TcKU3j3yJkCcVaLQM7Z3sBd-PbalmvtNEIqnjRrHJy_rUuTVvLfPAExCZcT63kS1Km7SQg6ItGfpSgN7lTIfK3ftp0JUhXbccwi83tOg7bwnIAYqFrWEvfSf963M7bJud1rtegfvZzRaj_BBr85nqGtompikacdJlH58CGnc4JJCGpapBYsG1TgsCXPYqWwsNdVWgDHnS9L0Op1GMZji_jJ0SvLdJAZYbCI8ySITeMiqGuG"
+      }
+    ]
+  },
+  "hkdf": {
+    "envelope": [
+      {
+        "name": "iOS report",
+        "ikmHex": "42d94226ae07f8e86abc3083f1cd3973d8622ab447bfca5cffe34d878fe29771",
+        "saltHex": "041d7386b7e7ae38773e59b247506419c5dfcd7757ed6b2c7ff353084b39fd6c01ad3d9f17a81d803b3b1d34a375b103501cc20abbd096bd620cffa076bde56f65",
+        "infoUtf8": "touchque-device-report:v1",
+        "length": 32,
+        "okmHex": "3b67e389d8d1cf2171032002feef6ebcb00199921aa16f591b19544b9866ccf9"
+      },
+      {
+        "name": "Android report",
+        "ikmHex": "c29cf246cbc787e4803f067b9c8d18fb0a13a0c9f6634c8f2abd6390da911c86",
+        "saltHex": "04b3e4f6fb0e3cfa3542c0737a846f1a14d08634b7c54181a1bf2cef8a856e4679cfb873d07e46b4839e501b7bfaddb2974ce7c05d3714b146a8565083c564ecf3",
+        "infoUtf8": "touchque-device-report:v1",
+        "length": 32,
+        "okmHex": "147d658d135ab972857fb460c915ee4c6822fedd335a46480223265e9416f2d2"
+      }
+    ],
+    "rfc5869": [
+      {
+        "name": "RFC 5869 A.1: basic",
+        "ikmHex": "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
+        "saltHex": "000102030405060708090a0b0c",
+        "infoHex": "f0f1f2f3f4f5f6f7f8f9",
+        "length": 42,
+        "prkHex": "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5",
+        "okmHex": "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
+      },
+      {
+        "name": "RFC 5869 A.2: longer inputs and outputs",
+        "ikmHex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f",
+        "saltHex": "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeaf",
+        "infoHex": "b0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff",
+        "length": 82,
+        "prkHex": "06a6b88c5853361a06104c9ceb35b45cef760014904671014a193f40c15fc244",
+        "okmHex": "b11e398dc80327a1c8e7f78c596a49344f012eda2d4efad8a050cc4c19afa97c59045a99cac7827271cb41c65e590e09da3275600c2f09b8367793a9aca3db71cc30c58179ec3e87c14c01d5c1f3434f1d87"
+      },
+      {
+        "name": "RFC 5869 A.3: empty salt and info",
+        "ikmHex": "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
+        "saltHex": "",
+        "infoHex": "",
+        "length": 42,
+        "prkHex": "19ef24a32c717b167f33a91d6f648bdf96596776afdb6377ac434c1c293ccb04",
+        "okmHex": "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8"
+      }
+    ]
+  },
+  "sealKeys": {
+    "ios": {
+      "privateScalarHex": "4dee1a2bdab4d6689f9fce49a81554e68370e46b542b89d5a1bed6d71b167984",
+      "publicX963B64url": "BERNzDsvRR9yh9-U0QwHU3zDSCE-WkS_MxRllna3Pmt6sCNczOfA4CjRmcJ1UiW12GBt2qH3gmniiKGgi1VjBR8",
+      "jwk": {
+        "kty": "EC",
+        "crv": "P-256",
+        "x": "RE3MOy9FH3KH35TRDAdTfMNIIT5aRL8zFGWWdrc-a3o",
+        "y": "sCNczOfA4CjRmcJ1UiW12GBt2qH3gmniiKGgi1VjBR8"
+      },
+      "thumbprint": "hLnuPmrSm_kveUnyDNREBa_tAcoWAh-HQVWpJdYIgI0"
+    },
+    "android": {
+      "privateScalarHex": "4851dc5964d0f47f47752690accdd0b723b4edfa132b2a8f71eb2436afa6ac58",
+      "publicX963B64url": "BBIvLUkojUEfia91uEnS9G-otcuAu-CznxC7F3Qf7O5exnekWlBv9gd3e4OvowBADNcZ_Aa6a8_oV27DxyD-tW4",
+      "jwk": {
+        "kty": "EC",
+        "crv": "P-256",
+        "x": "Ei8tSSiNQR-Jr3W4SdL0b6i1y4C74LOfELsXdB_s7l4",
+        "y": "xnekWlBv9gd3e4OvowBADNcZ_Aa6a8_oV27DxyD-tW4"
+      },
+      "thumbprint": "zAKM4bs7wbarjxlnn7weaEnsUDhGC_nDo65vS0Ho-AU"
+    }
+  },
+  "reports": {
+    "note": "seal.message = \"touchque-device:v1\\n{aud}\\n{iat}\\n{nonce}\\n{b64url(SHA-256(body text))}\". report = canonical {v:1, body, seal:{jwk, aud, iat, nonce, sig}}. On iOS the SDK also adds seal.as (b64url of the App Attest assertion over assertionClientDataHash) when the key is attested; Apple's assertion is not reproducible, so these reports carry none.",
+    "ios": {
+      "name": "iOS sign-in report",
+      "body": {
+        "object": {
+          "v": 1,
+          "pl": "ios",
+          "p": "sign_in",
+          "aud": "ios-app:com.example.shop",
+          "iat": 1795683631,
+          "nonce": "UTcHUiIfbku8D1F5r2bUMg",
+          "sid": "tq2_7ea2f8cbf92f21c2f01e9a6011acfb74",
+          "ch": "ch1.1795683630.C4hfvUpY7EINETkTcfalmg.376B8Vc4fKK5YVUGRPUlmA",
+          "tv": "1.0.0",
+          "t": {
+            "os": "iOS",
+            "br": "App",
+            "bv": 0,
+            "pf": "phone",
+            "tz": "Europe/Istanbul",
+            "tzo": -180,
+            "lang": [
+              "tr-TR",
+              "en-US"
+            ],
+            "scr": "393x852",
+            "dpr": 3,
+            "tp": 5
+          },
+          "s": {
+            "app": [
+              "screen_captured"
+            ]
+          },
+          "ms": 41
+        },
+        "text": "{\"aud\":\"ios-app:com.example.shop\",\"ch\":\"ch1.1795683630.C4hfvUpY7EINETkTcfalmg.376B8Vc4fKK5YVUGRPUlmA\",\"iat\":1795683631,\"ms\":41,\"nonce\":\"UTcHUiIfbku8D1F5r2bUMg\",\"p\":\"sign_in\",\"pl\":\"ios\",\"s\":{\"app\":[\"screen_captured\"]},\"sid\":\"tq2_7ea2f8cbf92f21c2f01e9a6011acfb74\",\"t\":{\"br\":\"App\",\"bv\":0,\"dpr\":3,\"lang\":[\"tr-TR\",\"en-US\"],\"os\":\"iOS\",\"pf\":\"phone\",\"scr\":\"393x852\",\"tp\":5,\"tz\":\"Europe/Istanbul\",\"tzo\":-180},\"tv\":\"1.0.0\",\"v\":1}",
+        "sha256B64url": "YzVUycbJj1r7XWbsXu83n2ZWVCJq9EHF8vK9GleZbEM"
+      },
+      "seal": {
+        "message": "touchque-device:v1\nios-app:com.example.shop\n1795683631\nUTcHUiIfbku8D1F5r2bUMg\nYzVUycbJj1r7XWbsXu83n2ZWVCJq9EHF8vK9GleZbEM",
+        "messageSha256Hex": "50a3086a3e9303c001953f6d6e3ac07226c7f84a6afd1a65dd45cfcc538e0128",
+        "jwk": {
+          "kty": "EC",
+          "crv": "P-256",
+          "x": "RE3MOy9FH3KH35TRDAdTfMNIIT5aRL8zFGWWdrc-a3o",
+          "y": "sCNczOfA4CjRmcJ1UiW12GBt2qH3gmniiKGgi1VjBR8"
+        },
+        "thumbprint": "hLnuPmrSm_kveUnyDNREBa_tAcoWAh-HQVWpJdYIgI0",
+        "sigP1363B64url": "h5V9ktNZuk2U88q0pCbAVm4BbL6pZwGSTRvg2LZc9AMbPXDcXZof5Ic5_7WpQydIQv0CVV6sBl98H9uIj9RQgQ",
+        "sigDerHex": "304502210087957d92d359ba4d94f3cab4a426c0566e016cbea96701924d1be0d8b65cf40302201b3d70dc5d9a1fe48739ffb5a943274842fd02555eac065f7c1fdb888fd45081",
+        "assertionClientDataHashB64url": "UKMIaj6TA8ABlT9tbjrAcibH-Epq_Rpl3UXPzFOOASg",
+        "object": {
+          "jwk": {
+            "kty": "EC",
+            "crv": "P-256",
+            "x": "RE3MOy9FH3KH35TRDAdTfMNIIT5aRL8zFGWWdrc-a3o",
+            "y": "sCNczOfA4CjRmcJ1UiW12GBt2qH3gmniiKGgi1VjBR8"
+          },
+          "aud": "ios-app:com.example.shop",
+          "iat": 1795683631,
+          "nonce": "UTcHUiIfbku8D1F5r2bUMg",
+          "sig": "h5V9ktNZuk2U88q0pCbAVm4BbL6pZwGSTRvg2LZc9AMbPXDcXZof5Ic5_7WpQydIQv0CVV6sBl98H9uIj9RQgQ"
+        }
+      },
+      "report": "{\"body\":\"{\\\"aud\\\":\\\"ios-app:com.example.shop\\\",\\\"ch\\\":\\\"ch1.1795683630.C4hfvUpY7EINETkTcfalmg.376B8Vc4fKK5YVUGRPUlmA\\\",\\\"iat\\\":1795683631,\\\"ms\\\":41,\\\"nonce\\\":\\\"UTcHUiIfbku8D1F5r2bUMg\\\",\\\"p\\\":\\\"sign_in\\\",\\\"pl\\\":\\\"ios\\\",\\\"s\\\":{\\\"app\\\":[\\\"screen_captured\\\"]},\\\"sid\\\":\\\"tq2_7ea2f8cbf92f21c2f01e9a6011acfb74\\\",\\\"t\\\":{\\\"br\\\":\\\"App\\\",\\\"bv\\\":0,\\\"dpr\\\":3,\\\"lang\\\":[\\\"tr-TR\\\",\\\"en-US\\\"],\\\"os\\\":\\\"iOS\\\",\\\"pf\\\":\\\"phone\\\",\\\"scr\\\":\\\"393x852\\\",\\\"tp\\\":5,\\\"tz\\\":\\\"Europe/Istanbul\\\",\\\"tzo\\\":-180},\\\"tv\\\":\\\"1.0.0\\\",\\\"v\\\":1}\",\"seal\":{\"aud\":\"ios-app:com.example.shop\",\"iat\":1795683631,\"jwk\":{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"RE3MOy9FH3KH35TRDAdTfMNIIT5aRL8zFGWWdrc-a3o\",\"y\":\"sCNczOfA4CjRmcJ1UiW12GBt2qH3gmniiKGgi1VjBR8\"},\"nonce\":\"UTcHUiIfbku8D1F5r2bUMg\",\"sig\":\"h5V9ktNZuk2U88q0pCbAVm4BbL6pZwGSTRvg2LZc9AMbPXDcXZof5Ic5_7WpQydIQv0CVV6sBl98H9uIj9RQgQ\"},\"v\":1}"
+    },
+    "android": {
+      "name": "Android sign-up report",
+      "body": {
+        "object": {
+          "v": 1,
+          "pl": "android",
+          "p": "sign_up",
+          "aud": "android-app:com.example.shop",
+          "iat": 1795683631,
+          "nonce": "T-gpAGAnDSHy2_q3Ht83Eg",
+          "sid": "tq2_834c5fd085d2bd830a803f181dfc6baa",
+          "aid": "and:5f2c1e9a7b3d4c60",
+          "ch": "ch1.1795683630.XNsPApEXK_TuAXK8uc1sZw.yJcK2TbveFJrB6VPbRxtpw",
+          "tv": "1.0.0",
+          "t": {
+            "os": "Android",
+            "br": "App",
+            "bv": 0,
+            "pf": "phone",
+            "tz": "Europe/Istanbul",
+            "tzo": -180,
+            "lang": [
+              "tr-TR"
+            ],
+            "scr": "412x915",
+            "dpr": 2.625,
+            "tp": 5
+          },
+          "s": {
+            "app": [
+              "adb",
+              "dev_options",
+              "vpn"
+            ]
+          },
+          "ms": 58
+        },
+        "text": "{\"aid\":\"and:5f2c1e9a7b3d4c60\",\"aud\":\"android-app:com.example.shop\",\"ch\":\"ch1.1795683630.XNsPApEXK_TuAXK8uc1sZw.yJcK2TbveFJrB6VPbRxtpw\",\"iat\":1795683631,\"ms\":58,\"nonce\":\"T-gpAGAnDSHy2_q3Ht83Eg\",\"p\":\"sign_up\",\"pl\":\"android\",\"s\":{\"app\":[\"adb\",\"dev_options\",\"vpn\"]},\"sid\":\"tq2_834c5fd085d2bd830a803f181dfc6baa\",\"t\":{\"br\":\"App\",\"bv\":0,\"dpr\":2.625,\"lang\":[\"tr-TR\"],\"os\":\"Android\",\"pf\":\"phone\",\"scr\":\"412x915\",\"tp\":5,\"tz\":\"Europe/Istanbul\",\"tzo\":-180},\"tv\":\"1.0.0\",\"v\":1}",
+        "sha256B64url": "cIPH9U6MaxBQ6SVorymWulCxEE-lvUEcwzHl2RMqKuk"
+      },
+      "seal": {
+        "message": "touchque-device:v1\nandroid-app:com.example.shop\n1795683631\nT-gpAGAnDSHy2_q3Ht83Eg\ncIPH9U6MaxBQ6SVorymWulCxEE-lvUEcwzHl2RMqKuk",
+        "messageSha256Hex": "22dd7c9c42e77c37a054b5895124123c23399308433ac080879d95c020bd60f1",
+        "jwk": {
+          "kty": "EC",
+          "crv": "P-256",
+          "x": "Ei8tSSiNQR-Jr3W4SdL0b6i1y4C74LOfELsXdB_s7l4",
+          "y": "xnekWlBv9gd3e4OvowBADNcZ_Aa6a8_oV27DxyD-tW4"
+        },
+        "thumbprint": "zAKM4bs7wbarjxlnn7weaEnsUDhGC_nDo65vS0Ho-AU",
+        "sigP1363B64url": "JxYDwjyW-KPI7TO0tp5tPtJwkKnntz8QcvV795y3KeOok4TSmgPNCW_dhpS43vqurdxzN1VN5iqfyAvxN60jiA",
+        "sigDerHex": "30450220271603c23c96f8a3c8ed33b4b69e6d3ed27090a9e7b73f1072f57bf79cb729e3022100a89384d29a03cd096fdd8694b8defaaeaddc7337554de62a9fc80bf137ad2388",
+        "assertionClientDataHashB64url": "It18nELnfDegVLWJUSQSPCM5kwhDOsCAh52VwCC9YPE",
+        "object": {
+          "jwk": {
+            "kty": "EC",
+            "crv": "P-256",
+            "x": "Ei8tSSiNQR-Jr3W4SdL0b6i1y4C74LOfELsXdB_s7l4",
+            "y": "xnekWlBv9gd3e4OvowBADNcZ_Aa6a8_oV27DxyD-tW4"
+          },
+          "aud": "android-app:com.example.shop",
+          "iat": 1795683631,
+          "nonce": "T-gpAGAnDSHy2_q3Ht83Eg",
+          "sig": "JxYDwjyW-KPI7TO0tp5tPtJwkKnntz8QcvV795y3KeOok4TSmgPNCW_dhpS43vqurdxzN1VN5iqfyAvxN60jiA"
+        }
+      },
+      "report": "{\"body\":\"{\\\"aid\\\":\\\"and:5f2c1e9a7b3d4c60\\\",\\\"aud\\\":\\\"android-app:com.example.shop\\\",\\\"ch\\\":\\\"ch1.1795683630.XNsPApEXK_TuAXK8uc1sZw.yJcK2TbveFJrB6VPbRxtpw\\\",\\\"iat\\\":1795683631,\\\"ms\\\":58,\\\"nonce\\\":\\\"T-gpAGAnDSHy2_q3Ht83Eg\\\",\\\"p\\\":\\\"sign_up\\\",\\\"pl\\\":\\\"android\\\",\\\"s\\\":{\\\"app\\\":[\\\"adb\\\",\\\"dev_options\\\",\\\"vpn\\\"]},\\\"sid\\\":\\\"tq2_834c5fd085d2bd830a803f181dfc6baa\\\",\\\"t\\\":{\\\"br\\\":\\\"App\\\",\\\"bv\\\":0,\\\"dpr\\\":2.625,\\\"lang\\\":[\\\"tr-TR\\\"],\\\"os\\\":\\\"Android\\\",\\\"pf\\\":\\\"phone\\\",\\\"scr\\\":\\\"412x915\\\",\\\"tp\\\":5,\\\"tz\\\":\\\"Europe/Istanbul\\\",\\\"tzo\\\":-180},\\\"tv\\\":\\\"1.0.0\\\",\\\"v\\\":1}\",\"seal\":{\"aud\":\"android-app:com.example.shop\",\"iat\":1795683631,\"jwk\":{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"Ei8tSSiNQR-Jr3W4SdL0b6i1y4C74LOfELsXdB_s7l4\",\"y\":\"xnekWlBv9gd3e4OvowBADNcZ_Aa6a8_oV27DxyD-tW4\"},\"nonce\":\"T-gpAGAnDSHy2_q3Ht83Eg\",\"sig\":\"JxYDwjyW-KPI7TO0tp5tPtJwkKnntz8QcvV795y3KeOok4TSmgPNCW_dhpS43vqurdxzN1VN5iqfyAvxN60jiA\"},\"v\":1}"
+    }
+  },
+  "derP1363": {
+    "note": "Signatures by sealKeys.android over each message. Android Keystore returns DER; the report needs P1363 (r || s, each left-padded to 32 bytes). Every pair verifies with that key.",
+    "publicJwk": {
+      "kty": "EC",
+      "crv": "P-256",
+      "x": "Ei8tSSiNQR-Jr3W4SdL0b6i1y4C74LOfELsXdB_s7l4",
+      "y": "xnekWlBv9gd3e4OvowBADNcZ_Aa6a8_oV27DxyD-tW4"
+    },
+    "cases": [
+      {
+        "name": "both halves have the high bit set (DER adds a 0x00 byte to each)",
+        "message": "touchque-device-risk-mobile-vector:der:2",
+        "rHex": "cdece49ccf8b513ede1cc97febc1b5559f1960ad7dabbf8fae603c3d04aaaf85",
+        "sHex": "f22dc363d7b630febd6685e82b8eb45440b2a3f0419b1be9b3edb373c0dda175",
+        "derHex": "3046022100cdece49ccf8b513ede1cc97febc1b5559f1960ad7dabbf8fae603c3d04aaaf85022100f22dc363d7b630febd6685e82b8eb45440b2a3f0419b1be9b3edb373c0dda175",
+        "p1363Hex": "cdece49ccf8b513ede1cc97febc1b5559f1960ad7dabbf8fae603c3d04aaaf85f22dc363d7b630febd6685e82b8eb45440b2a3f0419b1be9b3edb373c0dda175",
+        "p1363B64url": "zezknM-LUT7eHMl_68G1VZ8ZYK19q7-PrmA8PQSqr4XyLcNj17Yw_r1mhegrjrRUQLKj8EGbG-mz7bNzwN2hdQ"
+      },
+      {
+        "name": "both halves below the high bit (32-byte DER integers, no 0x00 byte)",
+        "message": "touchque-device-risk-mobile-vector:der:0",
+        "rHex": "2551610f327620560cfc40e0c9ddf6f7fd554b887276e9eed3940a64bc3312f1",
+        "sHex": "36ba64f23cc1f4c159949bb16a2286b5a1cacad9ae71e48a4901b6cedfef1fac",
+        "derHex": "304402202551610f327620560cfc40e0c9ddf6f7fd554b887276e9eed3940a64bc3312f1022036ba64f23cc1f4c159949bb16a2286b5a1cacad9ae71e48a4901b6cedfef1fac",
+        "p1363Hex": "2551610f327620560cfc40e0c9ddf6f7fd554b887276e9eed3940a64bc3312f136ba64f23cc1f4c159949bb16a2286b5a1cacad9ae71e48a4901b6cedfef1fac",
+        "p1363B64url": "JVFhDzJ2IFYM_EDgyd329_1VS4hydunu05QKZLwzEvE2umTyPMH0wVmUm7FqIoa1ocrK2a5x5IpJAbbO3-8frA"
+      },
+      {
+        "name": "r shorter than 32 bytes (P1363 pads r with leading zeros)",
+        "message": "touchque-device-risk-mobile-vector:der:81",
+        "rHex": "0007500520343a0d663bae1839c6478438a454823ae99e978c5007cbf4c0e79d",
+        "sHex": "97366f4a5109fbc86ba9b07d0793054ef4a1cb23eafbb079f1c1df46443709b9",
+        "derHex": "3044021f07500520343a0d663bae1839c6478438a454823ae99e978c5007cbf4c0e79d02210097366f4a5109fbc86ba9b07d0793054ef4a1cb23eafbb079f1c1df46443709b9",
+        "p1363Hex": "0007500520343a0d663bae1839c6478438a454823ae99e978c5007cbf4c0e79d97366f4a5109fbc86ba9b07d0793054ef4a1cb23eafbb079f1c1df46443709b9",
+        "p1363B64url": "AAdQBSA0Og1mO64YOcZHhDikVII66Z6XjFAHy_TA552XNm9KUQn7yGupsH0HkwVO9KHLI-r7sHnxwd9GRDcJuQ"
+      },
+      {
+        "name": "s shorter than 32 bytes (P1363 pads s with leading zeros)",
+        "message": "touchque-device-risk-mobile-vector:der:131",
+        "rHex": "261cfcb1601f5f074e64b3dd2f9b7c07632388d9b84a202c250083ae9cf58584",
+        "sHex": "0045869e727c536ab50bf0be379726d6d1bef58f11d35b9193b3a124066479fe",
+        "derHex": "30430220261cfcb1601f5f074e64b3dd2f9b7c07632388d9b84a202c250083ae9cf58584021f45869e727c536ab50bf0be379726d6d1bef58f11d35b9193b3a124066479fe",
+        "p1363Hex": "261cfcb1601f5f074e64b3dd2f9b7c07632388d9b84a202c250083ae9cf585840045869e727c536ab50bf0be379726d6d1bef58f11d35b9193b3a124066479fe",
+        "p1363B64url": "Jhz8sWAfXwdOZLPdL5t8B2MjiNm4SiAsJQCDrpz1hYQARYaecnxTarUL8L43lybW0b71jxHTW5GTs6EkBmR5_g"
+      }
+    ]
+  },
+  "zeroLeadingKey": {
+    "note": "x and y both start with 0x00. JWK coordinates are always 32 bytes (43 base64url characters); wrongIfTrimmed is what an SDK gives when it drops the leading zero (for example Java BigInteger.toByteArray), and must never be sent.",
+    "label": "touchque-device-risk-mobile-vector:zero-leading-29661",
+    "privateScalarHex": "639d9f87e272fdfeaab8481a3b0bf0b303c3153ef7b3624060f1b8036bbeb04d",
+    "publicX963Hex": "0400bc34a178fbc15ed8d431a8af3044f3d4a8bef8b7a6d4a76aaeb2e6cdf0250800514969a84a868925aac452202b1ce5a4dd288b0accb2988fa01fac8f84a83f",
+    "xHex": "00bc34a178fbc15ed8d431a8af3044f3d4a8bef8b7a6d4a76aaeb2e6cdf02508",
+    "yHex": "00514969a84a868925aac452202b1ce5a4dd288b0accb2988fa01fac8f84a83f",
+    "jwk": {
+      "kty": "EC",
+      "crv": "P-256",
+      "x": "ALw0oXj7wV7Y1DGorzBE89Sovvi3ptSnaq6y5s3wJQg",
+      "y": "AFFJaahKhoklqsRSICsc5aTdKIsKzLKYj6AfrI-EqD8"
+    },
+    "thumbprintInput": "{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"ALw0oXj7wV7Y1DGorzBE89Sovvi3ptSnaq6y5s3wJQg\",\"y\":\"AFFJaahKhoklqsRSICsc5aTdKIsKzLKYj6AfrI-EqD8\"}",
+    "thumbprint": "GNhTYcgjFzhzEcM4JZOSlonvwCdVP-aOEzXcpxfcL5g",
+    "wrongIfTrimmed": {
+      "jwk": {
+        "kty": "EC",
+        "crv": "P-256",
+        "x": "vDShePvBXtjUMaivMETz1Ki--Lem1KdqrrLmzfAlCA",
+        "y": "UUlpqEqGiSWqxFIgKxzlpN0oiwrMspiPoB-sj4SoPw"
+      },
+      "thumbprint": "U3KctBfpQ_Ib_lBJWNU3NruFfNFeMOqZdW8btnrJR0E"
+    },
+    "signature": {
+      "message": "touchque-device-risk-mobile-vector:zero-leading-key",
+      "sigP1363B64url": "3FP1-9Dju9yR8AbKwyTFJbereNiGY5JSTFxfLa_VeAUBbZ9W4Mp1mO00RkvJ9V5TIn8XWRbbkPoh8rJJ-M34QQ",
+      "sigDerHex": "3045022100dc53f5fbd0e3bbdc91f006cac324c525b7ab78d8866392524c5c5f2dafd578050220016d9f56e0ca7598ed34464bc9f55e53227f175916db90fa21f2b249f8cdf841"
+    }
+  },
+  "attest": {
+    "ios": {
+      "note": "App Attest: attestKey(keyId, clientDataHash) with clientDataHash = SHA-256(clientData); jwk is sealKeys.ios. pop = P1363 signature by the seal key over popMessage, with attestationObjectSha256B64url = b64url(SHA-256(attestationObject bytes)).",
+      "ch": "ch1.1795683600.APkzYChHupKl9sN5CG5EGg.nYAktSCZQ6dptIFYDOvtgA",
+      "jwk": {
+        "kty": "EC",
+        "crv": "P-256",
+        "x": "RE3MOy9FH3KH35TRDAdTfMNIIT5aRL8zFGWWdrc-a3o",
+        "y": "sCNczOfA4CjRmcJ1UiW12GBt2qH3gmniiKGgi1VjBR8"
+      },
+      "jwkThumbprint": "hLnuPmrSm_kveUnyDNREBa_tAcoWAh-HQVWpJdYIgI0",
+      "clientData": "touchque-device-key:v1\ntqpk_nnRP83QTbpXlbRdJCQuKg8_8bGtKPurQ\nch1.1795683600.APkzYChHupKl9sN5CG5EGg.nYAktSCZQ6dptIFYDOvtgA\nhLnuPmrSm_kveUnyDNREBa_tAcoWAh-HQVWpJdYIgI0",
+      "clientDataHashHex": "abf928b4c2df3fdadc079ae244bbce327baf899d1d97eecbb3daa6c8b2b143c9",
+      "clientDataHashB64url": "q_kotMLfP9rcB5riRLvOMnuviZ0dl-7Ls9qmyLKxQ8k",
+      "attestationObjectB64url": "dG91Y2hxdWUtZGV2aWNlLXJpc2stbW9iaWxlLXZlY3RvcjphdHRlc3RhdGlvbi1vYmplY3Q6WlKmupKi-UrMwLlyCAMU3I6ub2Uwzvx6AtJdkbILhBk",
+      "attestationObjectSha256B64url": "nIq49GI9AYGXrepgsnFwR1lyA5-w_NXaQmruB_VbIOc",
+      "popMessage": "touchque-device-attest:v1\nch1.1795683600.APkzYChHupKl9sN5CG5EGg.nYAktSCZQ6dptIFYDOvtgA\nnIq49GI9AYGXrepgsnFwR1lyA5-w_NXaQmruB_VbIOc",
+      "popP1363B64url": "R8sCl34-nw96ToxofHnBXIu9yi7njB1HB0Omno-0XYKis7075wCp3tIin1uRvOUng_DYFYLv7KCfyFnDwkPGeQ"
+    },
+    "android": {
+      "note": "KeyGenParameterSpec.setAttestationChallenge(challenge) with challenge = SHA-256(challengeInput).",
+      "ch": "ch1.1795683600.rNcIytK4Wb_T1IJQgX91lw.2uZguqmc9PmCj-7uHq3jjQ",
+      "challengeInput": "touchque-device-key:v1\ntqpk_nnRP83QTbpXlbRdJCQuKg8_8bGtKPurQ\nch1.1795683600.rNcIytK4Wb_T1IJQgX91lw.2uZguqmc9PmCj-7uHq3jjQ",
+      "challengeHex": "4f06e0bd0b8ab3d758d5537a893ce29dde09d3420592d5a9698497cd06c93ded",
+      "challengeB64url": "TwbgvQuKs9dY1VN6iTzind4J00IFktWpaYSXzQbJPe0"
+    }
+  }
+}

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- The report goes to Touchque over HTTPS. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Only to tell whether the active network is a VPN (a yes/no flag). -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+</manifest>

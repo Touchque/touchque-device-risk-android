@@ -1,0 +1,39 @@
+# Gradle and Android build outputs
+.gradle/
+.kotlin/
+build/
+captures/
+.externalNativeBuild/
+.cxx/
+*.apk
+*.aab
+*.ap_
+*.dex
+*.hprof
+
+# Machine-specific: the Android SDK path (Android Studio writes it)
+local.properties
+
+# Secrets and signing material: never commit them
+.env
+.env.*
+*.jks
+*.keystore
+*.p12
+google-services.json
+
+# IDE
+.idea/
+*.iml
+.vscode/
+.fleet/
+.classpath
+.project
+.settings/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log

@@ -1,0 +1,116 @@
+name: test
+
+# The SDK's JVM unit tests (the shared vectors in fixtures/, the attest rules, the
+# TLS pins, the merged manifest), lint, the release AAR, the example app, an unsigned
+# publish to devicerisk/build/staging-repo with every file Maven Central needs, and
+# the version check a release tag (plain semver, no "v") must pass; and every week,
+# that the live certificate chain of api.touchque.com still carries a key the SDK pins.
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['*']
+  schedule:
+    - cron: '23 5 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  versions:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: devicerisk/build.gradle.kts, CHANGELOG.md and README.md name the same version
+        run: |
+          version="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' devicerisk/build.gradle.kts)"
+          echo "devicerisk/build.gradle.kts: $version"
+          [ -n "$version" ] || { echo "::error::No version in devicerisk/build.gradle.kts"; exit 1; }
+          grep -qE "^## \[(${version//./\\.}|Unreleased)\]" CHANGELOG.md || { echo "::error::CHANGELOG.md has no ## [$version] or ## [Unreleased] section"; exit 1; }
+          grep -qF "com.touchque:touchque-device-risk-android:$version\"" README.md || { echo "::error::README.md does not install $version"; exit 1; }
+      - name: A release tag names that version, and the CHANGELOG dates it
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          tag="${GITHUB_REF#refs/tags/}"
+          version="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' devicerisk/build.gradle.kts)"
+          [ "$tag" = "$version" ] || { echo "::error::Tag $tag is not the SDK version $version (tags are plain semver: 1.2.3, no v)"; exit 1; }
+          grep -qE "^## \[${version//./\\.}\] — [0-9]{4}-[0-9]{2}-[0-9]{2}$" CHANGELOG.md || { echo "::error::CHANGELOG.md has no dated '## [$version] — YYYY-MM-DD' heading"; exit 1; }
+          ! grep -n "Not yet published" README.md CHANGELOG.md || { echo "::error::README.md or CHANGELOG.md still says 'Not yet published'"; exit 1; }
+
+  test:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      # AGP 9 needs JDK 17 or later; the runner image has the Android SDK with its licences accepted.
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
+        with:
+          distribution: temurin
+          java-version: '21'
+      # Also checks that gradle/wrapper/gradle-wrapper.jar is a genuine Gradle wrapper.
+      - uses: gradle/actions/setup-gradle@748248ddd2a24f49513d8f472f81c3a07d4d50e1 # v4.4.4
+      - run: >-
+          ./gradlew
+          :devicerisk:test
+          lint
+          assembleRelease
+          :devicerisk:publishReleasePublicationToStagingRepository
+      - name: The staged publication has every file Maven Central needs
+        run: |
+          d=$(echo devicerisk/build/staging-repo/com/touchque/touchque-device-risk-android/*/)
+          for f in .aar -sources.jar -javadoc.jar .module .pom; do
+            for c in "" .md5 .sha1; do
+              ls "$d"*"$f$c" > /dev/null || { echo "::error::No *$f$c in $d"; exit 1; }
+            done
+          done
+      - name: The POM carries what Maven Central requires
+        run: |
+          pom=$(echo devicerisk/build/staging-repo/com/touchque/touchque-device-risk-android/*/*.pom)
+          for tag in '<name>' '<description>' '<url>' '<license>' '<developer>' '<id>' '<connection>' '<developerConnection>'; do
+            grep -q "$tag" "$pom" || { echo "::error::$pom has no $tag"; exit 1; }
+          done
+          # Like the other Touchque POMs: the developer is an id and a name, no e-mail.
+          ! grep -n '<email>' "$pom" || { echo "::error::$pom has an e-mail"; exit 1; }
+      - name: The AAR asks apps for compileSdk 34, not an SDK minor such as 36.1
+        run: |
+          meta="$(unzip -p devicerisk/build/outputs/aar/devicerisk-release.aar META-INF/com/android/build/gradle/aar-metadata.properties)"
+          echo "$meta"
+          echo "$meta" | grep -qx 'minCompileSdk=34' || { echo "::error::minCompileSdk is not 34"; exit 1; }
+          ! echo "$meta" | grep -i 'minor' | grep -v '=0$' || { echo "::error::The AAR names an SDK minor"; exit 1; }
+
+  # The SDK fails closed when Touchque's certificate chain has none of the pinned keys
+  # (TlsPins.kt): this job says so first, while there is time to ship new pins.
+  live-pins:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: The live chain of api.touchque.com carries a pinned key
+        run: |
+          node --input-type=module -e '
+            import crypto from "node:crypto"; import fs from "node:fs"; import tls from "node:tls";
+            const file = "devicerisk/src/main/java/com/touchque/devicerisk/internal/TlsPins.kt";
+            const pins = new Map([...fs.readFileSync(file, "utf8").matchAll(/"([A-Za-z0-9+\/]{43}=)" to "([^"]+)"/g)].map((m) => [m[1], m[2]]));
+            if (pins.size !== 6) { console.log(`::error::${file} names ${pins.size} pins, not 6`); process.exit(1); }
+            const host = "api.touchque.com";
+            const socket = tls.connect({ host, port: 443, servername: host }, () => {
+              const seen = new Set(); const chain = [];
+              for (let c = socket.getPeerCertificate(true); c && c.raw && !seen.has(c.fingerprint256); c = c.issuerCertificate) {
+                seen.add(c.fingerprint256);
+                const spki = new crypto.X509Certificate(c.raw).publicKey.export({ type: "spki", format: "der" });
+                chain.push([c.subject?.CN, crypto.createHash("sha256").update(spki).digest("base64")]);
+              }
+              socket.end();
+              for (const [cn, h] of chain) console.log(`${pins.has(h) ? "pinned " + pins.get(h) + ":" : "       "} ${cn} ${h}`);
+              if (!chain.some(([, h]) => pins.has(h))) { console.log(`::error::No pinned key of ${file} in the ${host} chain: update the pins before the certificate changes.`); process.exit(1); }
+            });
+            socket.on("error", (e) => { console.log(`::error::${host}: ${e.code || e.message}`); process.exit(1); });
+          '
