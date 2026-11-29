@@ -25,6 +25,7 @@ import java.io.IOException
 import java.security.KeyPair
 import java.security.ProviderException
 import java.security.interfaces.ECPublicKey
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Executors
 
 /**
@@ -118,12 +119,17 @@ private class FakeEnv(var now: Long = 1_795_683_600_000L, var probe: DeviceProbe
     override val packageName = "com.example.shop"
     override val debuggable = false
     override var buildId = "google/husky/husky:15/AP4A.250205.002/12821496:user/release-keys|2025-02-05"
-    /** The thread the last sid() ran on: the install id is read from disk, never on the caller's thread. */
-    @Volatile var sidThread: Thread? = null
-    override fun sid() = "tq2_834c5fd085d2bd830a803f181dfc6baa".also { sidThread = Thread.currentThread() }
-    override fun androidId() = "5F2C1E9A7B3D4C60"
-    override fun traits() = Traits("phone", "Europe/Istanbul", -180, listOf("tr-TR", "en-US"), "412x915", 2.625)
-    override fun probe() = probe
+    /**
+     * Every blocking device read (the install id file, ANDROID_ID, the traits, the probe) with the thread it ran
+     * on, recorded at the call: none may run on the caller's thread. The Thread object, never its name: a
+     * coroutine renames its thread while it runs (kotlinx-coroutines debug mode, on under -ea).
+     */
+    val reads = ConcurrentLinkedQueue<Pair<String, Thread>>()
+    private fun <T> read(what: String, value: T): T = value.also { reads += what to Thread.currentThread() }
+    override fun sid() = read("sid", "tq2_834c5fd085d2bd830a803f181dfc6baa")
+    override fun androidId() = read("androidId", "5F2C1E9A7B3D4C60")
+    override fun traits() = read("traits", Traits("phone", "Europe/Istanbul", -180, listOf("tr-TR", "en-US"), "412x915", 2.625))
+    override fun probe() = read("probe", probe)
     override fun nowMs() = now
 }
 
@@ -568,26 +574,54 @@ class EngineTest {
 
     @Test
     fun identifyRunsOnTheSdkDispatcherNotTheCallersThread() = runBlocking {
-        val pool = Executors.newSingleThreadExecutor { Thread(it, "touchque-test-io") }
+        // The threads the injected io dispatcher runs on, compared by identity (a coroutine renames its thread
+        // while it runs, so a name read after the fact may carry " @coroutine#N").
+        val ioThreads = ConcurrentLinkedQueue<Thread>()
+        val pool = Executors.newSingleThreadExecutor { r -> Thread(r, "touchque-test-io").also { ioThreads += it } }
+        // Every blocking call, recorded on its own thread when it is made: the device reads (FakeEnv), the
+        // Keystore, the state file and the network.
+        val calls = env.reads
+        fun <T> on(what: String, block: () -> T): T {
+            calls += what to Thread.currentThread()
+            return block()
+        }
+        val recordingKeys = object : KeyBackend by keys {
+            override fun current() = on("keys.current") { keys.current() }
+            override fun generate(attestationChallenge: ByteArray?) = on("keys.generate") { keys.generate(attestationChallenge) }
+            override fun promote() = on("keys.promote") { keys.promote() }
+            override fun sign(message: ByteArray) = on("keys.sign") { keys.sign(message) }
+        }
+        val recordingState = object : StateStore by state {
+            override fun load() = on("state.load") { state.load() }
+            override fun save(state: AttestState) = on("state.save") { this@EngineTest.state.save(state) }
+            override fun update(change: (AttestState) -> AttestState) = on("state.update") { state.update(change) }
+        }
         try {
             val io = pool.asCoroutineDispatcher()
             val e = Engine(
                 siteKey = siteKey,
                 apiBase = "https://api.touchque.com",
-                api = Api("https://api.touchque.com", siteKey, server),
-                keys = keys,
-                state = state,
+                api = Api("https://api.touchque.com", siteKey) { url, body, timeoutMs -> on("post") { server.post(url, body, timeoutMs) } },
+                keys = recordingKeys,
+                state = recordingState,
                 env = env,
                 scope = CoroutineScope(SupervisorJob() + io),
                 io = io,
                 reportKey = ReportKey(rk.getString("kid"), Bytes.fromB64url(rk.getString("publicX963B64url"))),
                 version = "1.0.0",
             )
-            e.start().join()
             val caller = Thread.currentThread()
+            e.start().join()
+            calls.clear()
             e.identify("sign_in", 5000)
-            assertEquals("touchque-test-io", env.sidThread?.name)
-            assertNotEquals(caller, env.sidThread)
+            assertTrue("a sealed report", lastReport().second != null)
+            val made = calls.map { it.first }.toSet()
+            for (call in listOf("probe", "traits", "androidId", "sid", "keys.current", "keys.sign", "state.load", "post")) {
+                assertTrue("identify made $call: $made", call in made)
+            }
+            assertTrue("one io thread: $ioThreads", ioThreads.size == 1)
+            assertEquals("calls off the io thread", emptyList<String>(), calls.filter { it.second !in ioThreads }.map { it.first })
+            assertTrue("no call on the caller's thread", calls.none { it.second === caller })
         } finally {
             pool.shutdownNow()
         }
