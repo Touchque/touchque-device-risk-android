@@ -278,9 +278,9 @@ A debug build of the example also takes `-e apiBase <your test API base>`
 ## Versions and releases
 
 Releases follow semantic versioning. Git tags are the plain version, with no
-`v` prefix: `1.0.0`. The Maven coordinates name the same version
-(`com.touchque:touchque-device-risk-android:1.0.0`), and `CHANGELOG.md` lists
-the changes. To build and test the SDK yourself, see `CONTRIBUTING.md`.
+`v` prefix (for example `1.0.2`, never `v1.0.2`). The Maven coordinates name
+the same version (`com.touchque:touchque-device-risk-android:<version>`), and
+`CHANGELOG.md` lists the changes. To build and test the SDK yourself, see `CONTRIBUTING.md`.
 
 ## License
 
