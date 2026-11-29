@@ -18,7 +18,7 @@ trusted result: the visitor, how sure Touchque is, and the risk signals.
 ```kotlin
 // settings.gradle.kts: mavenCentral() in dependencyResolutionManagement.repositories
 dependencies {
-    implementation("com.touchque:touchque-device-risk-android:1.0.0")
+    implementation("com.touchque:touchque-device-risk-android:1.0.1")
 }
 ```
 
@@ -79,7 +79,16 @@ timeout; after that the report goes unsealed with the `key_pending` flag. A
 key that exists but can no longer sign (for example after a Keystore reset) is
 replaced with a new one, within the call when there is time (else that one
 report goes unsealed with `key_pending`), and the new key is then attested in
-the background.
+the background. A Keystore that is only busy never makes the SDK replace a
+key at once: that report goes unsealed with `key_pending`, and the same key
+seals the next one. Only a key that still cannot seal three reports in a row
+over at least a day is replaced in the same way.
+
+Use the SDK in one process of your app (usually the main one): it keeps its
+key and state for one process. Calling `configure` again with another site key
+replaces the configuration: the previous one starts no new key work, and key
+work it already started (an attest under way) finishes first. A seal key that
+already exists seals the new configuration's reports at once all the same.
 
 Each `identify` first fetches a one-time challenge from Touchque. Without it
 there is no report: `identify` fails (`NETWORK`, `TLS_PIN_MISMATCH`, `SERVER`

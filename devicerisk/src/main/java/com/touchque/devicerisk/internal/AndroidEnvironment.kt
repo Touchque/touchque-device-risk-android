@@ -43,7 +43,7 @@ internal class AndroidEnvironment(private val context: Context) : Environment {
     private val probe = AndroidProbe(context)
 
     val stateStore: StateStore = FileStateStore(dir)
-    val sealKeys: KeyBackend = KeystoreSealKey(dir)
+    val sealKeys: KeyBackend = KeystoreSealKey(dir, known = { stateStore.load().knownKeys() })
 
     override val packageName: String = context.packageName
     override val debuggable: Boolean = (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0

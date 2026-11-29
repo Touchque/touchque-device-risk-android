@@ -77,6 +77,8 @@ private class FakeKeys(var attestationUnsupported: Boolean = false) : KeyBackend
 
     override fun isTransient(failure: Exception) = transient(failure)
 
+    override fun isPermanent(failure: Exception) = false
+
     fun thumbprint() = current()!!.thumbprint
 }
 
@@ -136,12 +138,12 @@ class EngineTest {
     private val state = MemoryStateStore()
     private val env = FakeEnv()
 
-    private fun engine(k: KeyBackend = keys) = Engine(
+    private fun engine(k: KeyBackend = keys, st: StateStore = state) = Engine(
         siteKey = siteKey,
         apiBase = "https://api.touchque.com",
         api = Api("https://api.touchque.com", siteKey, server),
         keys = k,
-        state = state,
+        state = st,
         env = env,
         scope = CoroutineScope(Job() + Dispatchers.Unconfined),
         io = Dispatchers.Unconfined,
@@ -634,9 +636,10 @@ class EngineTest {
     // a new KeystoreSealKey and a new Engine over the same Keystore, folder and state.
 
     private val keystore = MemoryKeystore()
+    private val sealFiles = FaultyPointerFiles()
     private val sealFolder by lazy { File(tmp.root, "touchque-device-risk") }
 
-    private fun sealKeys() = KeystoreSealKey(lazy { sealFolder }, keystore)
+    private fun sealKeys() = KeystoreSealKey(lazy { sealFolder }, keystore, sealFiles) { state.load().knownKeys() }
 
     /** The alias the pointer file names, or null when there is no pointer. */
     private fun sealPointer(): String? = File(sealFolder, KeystoreSealKey.POINTER).takeIf { it.isFile }?.readText()
@@ -849,6 +852,414 @@ class EngineTest {
         assertEquals(setOf(KeystoreSealKey.ALIAS), keystore.keys.keys)
         e.identify("sign_in", 5000)
         assertEquals(legacy, sealedBy(lastReport().second))
+    }
+
+    // The failure paths over the real KeystoreSealKey.
+
+    /** A first install whose first key Touchque attested: that key, in the second slot. */
+    private suspend fun attestedFirstKey(): String {
+        engine(sealKeys()).prepare(needed = false)
+        val k1 = attestedKeys().single()
+        assertEquals(KeystoreSealKey.ALIAS_NEXT, sealPointer())
+        assertEquals(tagOf(k1), state.load().attestedFor)
+        return k1
+    }
+
+    /** A first key that completed attested:false, then an OS update and a day: the next start makes a new key beside it. */
+    private suspend fun rejectedFirstKeyBeforeAnOsUpdate(): String {
+        server.attestScript += { FakeServer.ok("""{"attested":false,"reason":"boot_unverified"}""") }
+        engine(sealKeys()).prepare(needed = false)
+        val k1 = pointedKey()!!
+        env.now += Engine.DAY_MS + 1
+        env.buildId = osUpdate
+        return k1
+    }
+
+    @Test
+    fun keystoreAPointerThatCannotBeReadNeverDeletesTheAttestedKey() = runBlocking {
+        val k1 = attestedFirstKey()
+        val requests = server.requests.size
+        sealFiles.faults.fail("read")
+        val e = engine(sealKeys())
+        e.prepare(needed = false)
+        assertEquals("no challenge, no new key", requests, server.requests.size)
+        assertEquals(1, keystore.generated.size)
+        assertEquals(emptyList<String>(), keystore.deleted)
+        e.identify("sign_in", 5000)
+        assertEquals("the attested key still seals", k1, sealedBy(lastReport().second))
+    }
+
+    @Test
+    fun keystoreAnEmptyPointerAfterAPowerLossKeepsTheAttestedKey() = runBlocking {
+        val k1 = attestedFirstKey()
+        File(sealFolder, KeystoreSealKey.POINTER).writeText("")
+        val e = engine(sealKeys())
+        e.prepare(needed = false)
+        assertEquals(1, server.count("attest"))
+        assertEquals(emptyList<String>(), keystore.deleted)
+        assertEquals(KeystoreSealKey.ALIAS_NEXT, sealPointer())
+        e.identify("sign_in", 5000)
+        assertEquals(k1, sealedBy(lastReport().second))
+    }
+
+    @Test
+    fun keystoreAKeystoreReadErrorNeverMakesOrReplacesAKey() = runBlocking {
+        val k1 = attestedFirstKey()
+        keystore.faults.fail("publicJwk")
+        val e = engine(sealKeys())
+        e.prepare(needed = false)
+        e.identify("sign_in", 5000)
+        val (body, seal) = lastReport()
+        assertNull("the key cannot be read: unsealed this time", seal)
+        assertEquals(listOf("key_pending"), flags(body))
+        assertEquals(1, keystore.generated.size)
+        assertEquals(emptyList<String>(), keystore.deleted)
+        assertEquals(1, server.count("attest"))
+        assertEquals(tagOf(k1), state.load().attestedFor)
+        // Once the Keystore answers again, the same key seals.
+        keystore.faults.heal("publicJwk")
+        e.identify("sign_in", 5000)
+        assertEquals(k1, sealedBy(lastReport().second))
+    }
+
+    @Test
+    fun keystoreABusyKeystoreWhileSigningNeverReplacesTheKey() = runBlocking {
+        val k1 = attestedFirstKey()
+        keystore.faults.fail("sign")
+        val e = engine(sealKeys())
+        e.prepare(needed = false)
+        e.identify("sign_in", 5000)
+        val (body, seal) = lastReport()
+        assertNull(seal)
+        assertEquals(listOf("key_pending"), flags(body))
+        assertEquals("no repair on an error that may pass", emptyList<String>(), keystore.deleted)
+        assertEquals(1, keystore.generated.size)
+        keystore.faults.heal("sign")
+        e.identify("sign_in", 5000)
+        assertEquals(k1, sealedBy(lastReport().second))
+    }
+
+    @Test
+    fun keystoreAnUnrecoverableKeyIsReplacedAfterTwoFailures() = runBlocking {
+        val k1 = attestedFirstKey()
+        val alias = sealPointer()!!
+        keystore.brokenError = { java.security.UnrecoverableKeyException("Failed to obtain information about key") }
+        keystore.broken += alias
+        val e = engine(sealKeys())
+        e.identify("sign_in", 5000)
+        val seal = lastReport().second
+        assertNotNull(seal)
+        assertNotEquals(k1, sealedBy(seal))
+        assertTrue(alias in keystore.deleted)
+        assertEquals(tagOf(pointedKey()!!), state.load().attestedFor)
+    }
+
+    @Test
+    fun keystoreOneFailedSignIsNotEnoughToReplaceTheKey() = runBlocking {
+        val k1 = attestedFirstKey()
+        keystore.brokenError = { java.security.UnrecoverableKeyException("Failed to obtain information about key") }
+        keystore.faults.fail("sign", times = 1)
+        keystore.transientError = { java.security.UnrecoverableKeyException("Failed to obtain information about key") }
+        val e = engine(sealKeys())
+        e.identify("sign_in", 5000)
+        assertEquals(k1, sealedBy(lastReport().second))
+        assertEquals(emptyList<String>(), keystore.deleted)
+    }
+
+    @Test
+    fun keystoreHadKeyComesFromTheReadThatDecidedTheAttest() = runBlocking {
+        val k1 = rejectedFirstKeyBeforeAnOsUpdate()
+        // The first read of the current key works; any later one fails.
+        keystore.faults.fail("publicJwk:${KeystoreSealKey.ALIAS_NEXT}", times = 1, after = 1)
+        server.attestScript += { FakeServer.ok("""{"attested":false,"reason":"boot_unverified"}""") }
+        engine(sealKeys()).prepare(needed = false)
+        assertEquals(2, server.count("attest"))
+        assertEquals("the known key is never thrown away for a rejected one", k1, pointedKey())
+        assertEquals(1, keystore.keys.size)
+        assertEquals(tagOf(k1), state.load().completedFor)
+    }
+
+    @Test
+    fun keystoreAPointerThatCannotBeWrittenBacksOffAndSendsUnsealedReports() = runBlocking {
+        sealFiles.faults.fail("replace")
+        val e = engine(sealKeys())
+        e.prepare(needed = false)
+        assertEquals(1, server.count("challenge"))
+        assertEquals("the first key is not attested when it cannot become the current key", 0, server.count("attest"))
+        assertEquals(1, state.load().failures)
+        assertNull(sealPointer())
+        assertEquals(emptyList<String>(), keystore.keys.keys.toList())
+        e.identify("sign_in", 5000)
+        assertNull(lastReport().second)
+        assertEquals(listOf("key_pending"), flags(lastReport().first))
+        // The next start tries again; after that, an hour.
+        engine(sealKeys()).prepare(needed = false)
+        assertEquals(2, keystore.generated.size)
+        val challenges = server.count("challenge")
+        val generated = keystore.generated.size
+        for (start in 1..3) engine(sealKeys()).prepare(needed = false)
+        assertEquals("no challenge in the back-off", challenges, server.count("challenge"))
+        assertEquals("no key in the back-off", generated, keystore.generated.size)
+        // Once the folder can be written, the first key is attested and seals.
+        sealFiles.faults.heal("replace")
+        env.now += Engine.HOUR_MS
+        val f = engine(sealKeys())
+        f.prepare(needed = false)
+        assertEquals(1, server.count("attest"))
+        assertEquals(attestedKeys().single(), pointedKey())
+        assertEquals(tagOf(pointedKey()!!), state.load().attestedFor)
+        f.identify("sign_in", 5000)
+        assertEquals(pointedKey(), sealedBy(lastReport().second))
+    }
+
+    @Test
+    fun keystoreNetworkErrorsOnAFirstKeyKeepItSealingAndBackOff() = runBlocking {
+        server.attestScript += { throw IOException("connection reset") }
+        server.attestScript += { throw IOException("connection reset") }
+        val e = engine(sealKeys())
+        e.prepare(needed = false)
+        assertEquals(2, server.count("attest"))
+        val first = attestedKeys()[0]
+        assertEquals("the first key stays the current one", first, pointedKey())
+        assertEquals("the retry's key was dropped", 1, keystore.keys.size)
+        assertEquals(1, state.load().failures)
+        assertNull(state.load().completedFor)
+        e.identify("sign_in", 5000)
+        assertEquals(first, sealedBy(lastReport().second))
+        // The next start attests again and the new key replaces the never-completed one.
+        engine(sealKeys()).prepare(needed = false)
+        assertEquals(3, server.count("attest"))
+        assertEquals(attestedKeys().last(), pointedKey())
+        assertEquals(1, keystore.keys.size)
+    }
+
+    @Test
+    fun keystoreServerErrorsOnAPendingKeyDiscardItAndKeepTheKnownKey() = runBlocking {
+        val k1 = rejectedFirstKeyBeforeAnOsUpdate()
+        server.attestScript += { FakeServer.status(503, "unavailable") }
+        server.attestScript += { FakeServer.status(502, "bad_gateway") }
+        val e = engine(sealKeys())
+        e.prepare(needed = false)
+        assertEquals(3, server.count("attest"))
+        assertEquals(k1, pointedKey())
+        assertEquals(1, keystore.keys.size)
+        assertEquals(2, keystore.deleted.size)
+        assertEquals(1, state.load().failures)
+        e.identify("sign_in", 5000)
+        assertEquals(k1, sealedBy(lastReport().second))
+    }
+
+    @Test
+    fun keystoreAttestUnchallengedOnAPendingKeyRetriesWithAFreshKey() = runBlocking {
+        rejectedFirstKeyBeforeAnOsUpdate()
+        server.attestScript += { FakeServer.status(400, "attest_unchallenged") }
+        engine(sealKeys()).prepare(needed = false)
+        assertEquals(3, server.count("attest"))
+        val (_, rejected, accepted) = attestedKeys()
+        assertNotEquals(rejected, accepted)
+        assertEquals(accepted, pointedKey())
+        assertEquals(1, keystore.keys.size)
+        assertEquals(tagOf(accepted), state.load().attestedFor)
+    }
+
+    @Test
+    fun keystoreAnotherRefusalKeepsTheFirstKeyAndWaitsADay() = runBlocking {
+        server.attestScript += { FakeServer.status(400, "attest_invalid") }
+        val e = engine(sealKeys())
+        e.prepare(needed = false)
+        assertEquals(1, server.count("attest"))
+        assertEquals(env.now + Engine.DAY_MS, state.load().backoffUntil)
+        val first = attestedKeys().single()
+        assertEquals(first, pointedKey())
+        engine(sealKeys()).prepare(needed = false)
+        assertEquals(1, server.count("attest"))
+        e.identify("sign_in", 5000)
+        assertEquals(first, sealedBy(lastReport().second))
+    }
+
+    @Test
+    fun keystoreAKeystoreThatCannotAttestGivesAPlainKeyAndIsMarkedAfterThreeFailures() = runBlocking {
+        keystore.faults.fail("generateAttested")
+        val e = engine(sealKeys())
+        e.prepare(needed = false)
+        val plain = pointedKey()!!
+        assertTrue(state.load().attestUnavailable)
+        e.identify("sign_in", 5000)
+        assertEquals(plain, sealedBy(lastReport().second))
+        assertEquals(listOf("attest_unavailable"), flags(lastReport().first))
+        engine(sealKeys()).prepare(needed = false)
+        env.now += Engine.HOUR_MS
+        engine(sealKeys()).prepare(needed = false)
+        assertTrue(state.load().attestUnsupported)
+        assertEquals("the plain key was never replaced", plain, pointedKey())
+        assertEquals(1, keystore.keys.size)
+        assertEquals(0, server.count("attest"))
+    }
+
+    @Test
+    fun keystoreAttestNeededReplacesTheKeyThroughThePendingSlot() = runBlocking {
+        val k1 = attestedFirstKey()
+        val e = engine(sealKeys())
+        e.prepare(needed = false)
+        server.identifyAnswer = { FakeServer.ok("""{"requestId":"dre_2","visitorId":"tqv_2","confidence":0.5,"attest":"needed"}""") }
+        e.identify("sign_in", 5000)
+        assertEquals(k1, sealedBy(lastReport().second))
+        assertEquals(2, server.count("attest"))
+        val k2 = attestedKeys().last()
+        assertEquals(k2, pointedKey())
+        assertEquals(KeystoreSealKey.ALIAS, sealPointer())
+        assertEquals(listOf(KeystoreSealKey.ALIAS_NEXT), keystore.deleted)
+        assertEquals(tagOf(k2), state.load().attestedFor)
+    }
+
+    // A second configure (another site key) runs a second Engine over the same Keystore, pointer and state.
+
+    @Test
+    fun keystoreTwoEnginesNeverInterleaveTheirKeyWork() = runBlocking {
+        val otherSiteKey = "tqpk_" + "B".repeat(32)
+        val other = Engine(
+            siteKey = otherSiteKey,
+            apiBase = "https://api.touchque.com",
+            api = Api("https://api.touchque.com", otherSiteKey, server),
+            keys = sealKeys(),
+            state = state,
+            env = env,
+            scope = CoroutineScope(Job() + Dispatchers.Unconfined),
+            io = Dispatchers.Unconfined,
+            reportKey = ReportKey(rk.getString("kid"), Bytes.fromB64url(rk.getString("publicX963B64url"))),
+            version = "1.0.0",
+        )
+        var worker: Thread? = null
+        var generatedDuringAttest = -1
+        server.attestScript += {
+            worker = Thread { runBlocking { other.prepare(needed = false) } }.also { it.start() }
+            Thread.sleep(300)
+            generatedDuringAttest = keystore.generated.size
+            FakeServer.ok("""{"attested":true}""")
+        }
+        engine(sealKeys()).prepare(needed = false)
+        worker!!.join(5_000)
+        assertEquals("the second engine waited for the first one's attest", 1, generatedDuringAttest)
+        assertEquals(2, server.count("attest"))
+        // The second engine then attested its own key for its workspace; keys, pointer and state agree.
+        val last = attestedKeys().last()
+        assertEquals(last, pointedKey())
+        assertEquals(1, keystore.keys.size)
+        assertEquals("$last|https://api.touchque.com|$otherSiteKey", state.load().attestedFor)
+    }
+
+    @Test
+    fun aRetiredEngineDoesNoMoreKeyWork() = runBlocking {
+        val e = engine(sealKeys())
+        e.retire()
+        e.prepare(needed = false)
+        assertEquals(0, server.requests.size)
+        assertEquals(0, keystore.generated.size)
+    }
+
+    // Review of 2d15c66: the replaced key left by a failed delete, sign errors that never pass, an unreadable state
+    // file, and identify after a reconfigure.
+
+    @Test
+    fun keystoreALeftoverOldKeyAndAPointerReadFaultNeverCostTheAttestedKey() = runBlocking {
+        val k1 = attestedFirstKey()
+        val e = engine(sealKeys())
+        e.prepare(needed = false)
+        // attest:"needed" replaces K1 with K2; the delete of K1 fails (a busy Keystore), so K1 stays in the other slot.
+        keystore.faults.fail("delete", times = 1, after = 1)
+        server.identifyAnswer = { FakeServer.ok("""{"requestId":"dre_2","visitorId":"tqv_2","confidence":0.5,"attest":"needed"}""") }
+        e.identify("sign_in", 5000)
+        server.identifyAnswer = { FakeServer.ok("""{"requestId":"dre_1","visitorId":"tqv_1","confidence":0.93}""") }
+        val k2 = attestedKeys().last()
+        assertNotEquals(k1, k2)
+        assertEquals(k2, pointedKey())
+        assertEquals(k1, keystore.thumbprintOf(KeystoreSealKey.ALIAS_NEXT))
+        assertEquals(tagOf(k2), state.load().attestedFor)
+        val attests = server.count("attest")
+
+        // The next start: one read of the pointer fails (EMFILE).
+        sealFiles.faults.fail("read", times = 1)
+        val f = engine(sealKeys())
+        f.prepare(needed = false)
+        f.identify("sign_in", 5000)
+        lastReport().second?.let { assertEquals("never sealed by the replaced key", k2, sealedBy(it)) }
+        assertEquals("the pointer is never rewritten on a read fault", KeystoreSealKey.ALIAS, sealPointer())
+        // And the start after it.
+        val g = engine(sealKeys())
+        g.prepare(needed = false)
+        g.identify("sign_in", 5000)
+        assertEquals("no extra attest", attests, server.count("attest"))
+        assertEquals("the attested key is kept", k2, keystore.thumbprintOf(KeystoreSealKey.ALIAS))
+        assertEquals(k2, sealedBy(lastReport().second))
+    }
+
+    @Test
+    fun keystoreAKeyThatKeepsFailingWithAnErrorThatMayPassIsRepairedAfterADay() = runBlocking {
+        val k1 = attestedFirstKey()
+        val alias = sealPointer()!!
+        // Before Android 13, a key blob the Keystore can no longer use can come as an InvalidKeyException that does not
+        // say it is permanent.
+        keystore.brokenError = { java.security.InvalidKeyException("Keystore operation failed", ProviderException("INVALID_KEY_BLOB")) }
+        keystore.broken += alias
+        val e = engine(sealKeys())
+        e.prepare(needed = false)
+        e.identify("sign_in", 5000)
+        assertNull(lastReport().second)
+        env.now += Engine.HOUR_MS
+        e.identify("sign_in", 5000)
+        assertNull(lastReport().second)
+        assertEquals("not within the first day", emptyList<String>(), keystore.deleted)
+        env.now += Engine.DAY_MS
+        e.identify("sign_in", 5000)
+        val seal = lastReport().second
+        assertNotNull("a key that kept failing for a day is replaced", seal)
+        assertNotEquals(k1, sealedBy(seal))
+        assertTrue(alias in keystore.deleted)
+        assertEquals(tagOf(pointedKey()!!), state.load().attestedFor)
+    }
+
+    @Test
+    fun keystoreAnUnreadableStateFileNeverReplacesTheKey() = runBlocking {
+        val stateFolder = File(tmp.root, "state")
+        val fileState = FileStateStore(lazy { stateFolder })
+        engine(sealKeys(), fileState).prepare(needed = false)
+        val k1 = attestedKeys().single()
+        assertEquals(tagOf(k1), fileState.load().attestedFor)
+        // The state file cannot be read (here: a folder in its place).
+        val file = File(stateFolder, "attest.properties")
+        assertTrue(file.delete())
+        assertTrue(file.mkdirs())
+        val requests = server.requests.size
+        val f = engine(sealKeys(), fileState)
+        f.prepare(needed = false)
+        assertEquals("no attest on a state that cannot be read", requests, server.requests.size)
+        assertEquals(emptyList<String>(), keystore.deleted)
+        f.identify("sign_in", 5000)
+        assertEquals(k1, sealedBy(lastReport().second))
+        assertEquals(1, keystore.keys.size)
+    }
+
+    @Test
+    fun keystoreIdentifyAfterAReconfigureNeverWaitsForTheOldEnginesAttest() = runBlocking {
+        rejectedFirstKeyBeforeAnOsUpdate()
+        var elapsed = -1L
+        server.attestScript += {
+            // A configure while the old engine attests: the new engine has a key already.
+            val worker = Thread {
+                runBlocking {
+                    val b = engine(sealKeys())
+                    b.start()
+                    val started = System.nanoTime()
+                    b.identify("sign_in", 4000)
+                    elapsed = (System.nanoTime() - started) / 1_000_000
+                }
+            }
+            worker.start()
+            worker.join(10_000)
+            FakeServer.ok("""{"attested":true}""")
+        }
+        engine(sealKeys()).prepare(needed = false)
+        assertTrue("identify waited $elapsed ms for the key", elapsed in 0..1_500)
     }
 
     private fun flags(body: JSONObject): List<String> = body.getJSONObject("s").getJSONArray("app").let { a -> (0 until a.length()).map(a::getString) }

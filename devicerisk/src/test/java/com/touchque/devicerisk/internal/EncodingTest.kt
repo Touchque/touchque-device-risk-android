@@ -84,8 +84,9 @@ class EncodingTest {
         val state = FileStateStore(unavailable)
         val sids = SidStore(unavailable)
         assertEquals(0, resolved)
-        // Storage that cannot be reached: nothing remembered, and a valid install id for this run.
-        assertEquals(AttestState(), state.load())
+        // Storage that cannot be reached: the state is an error (never an empty state that would replace a known key),
+        // a save is dropped, and a valid install id for this run.
+        assertTrue(runCatching { state.load() }.isFailure)
         state.save(AttestState(attestUnsupported = true))
         val sid = sids.get()
         assertTrue(Report.isSid(sid))

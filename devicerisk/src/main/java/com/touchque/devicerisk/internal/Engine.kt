@@ -40,7 +40,26 @@ internal data class EngineIdentification(val requestId: String, val visitorId: S
  *   the device as unable to attest, and that is tested again after an OS
  *   update or a week.
  * - attest:"needed" makes a new key only after a completed attest (HTTP 200) of the current key.
- * - A key that can no longer sign is replaced, and the replacement attested.
+ * - A key that can no longer sign is replaced, and the replacement attested:
+ *   at once when two signatures in a row fail for good (the Keystore
+ *   invalidated or lost the key). An error that may pass (a busy Keystore)
+ *   never replaces it at once; only a key that still could not seal three
+ *   reports in a row over at least a day is replaced (a Keystore that does
+ *   not say the key is gone for good, for example before Android 13).
+ * - When the Keystore, the key pointer or the attest state cannot tell
+ *   whether there is a key or what Touchque knows, no key is made, promoted or
+ *   deleted: the attest waits for a later start and reports go unsealed with
+ *   key_pending meanwhile.
+ * - When a new key cannot become the current one (its pointer cannot be
+ *   written), the key is dropped and the attest waits on the same back-off;
+ *   no plain key is made either until then.
+ *
+ * The key work (warm-up, attest, repair) of every engine in the process runs
+ * under one lock, and configure retires the engine it replaces, so a second
+ * configure never interleaves with the first engine's key work (work already
+ * started finishes first). A key that exists is ready at once all the same:
+ * identify never waits for another engine's attest. The SDK is meant for one
+ * process.
  */
 internal class Engine(
     val siteKey: String,
@@ -54,22 +73,31 @@ internal class Engine(
     private val reportKey: ReportKey = ReportKey.PRODUCTION,
     private val version: String = BuildConfig.SDK_VERSION,
 ) {
-    private val attestLock = Mutex()
+    @Volatile
+    private var retired = false
     private val keyReady = CompletableDeferred<Unit>()
     private val workspace = "$apiBase|$siteKey"
 
     private fun tag(jwk: P256.Jwk) = "${jwk.thumbprint}|$workspace"
 
+    /** Another configure replaced this engine: it starts no more key work (identify still runs). */
+    fun retire() {
+        retired = true
+    }
+
     /** The warm-up, in the background: the key is ready as soon as it exists (the attest goes on). */
     fun start(): Job = scope.launch(io) {
         try {
+            // Before the key work lock, which another engine's attest may hold for its network calls.
+            if (runCatching { keys.current() }.getOrNull() != null) keyReady.complete(Unit)
             prepare(needed = false)
         } finally {
             keyReady.complete(Unit)
         }
     }
 
-    internal suspend fun prepare(needed: Boolean) = attestLock.withLock {
+    internal suspend fun prepare(needed: Boolean) = KEY_WORK.withLock {
+        if (retired) return@withLock
         try {
             prepareLocked(needed)
         } catch (e: Exception) {
@@ -81,9 +109,16 @@ internal class Engine(
     private suspend fun prepareLocked(needed: Boolean) {
         val now = env.nowMs()
         val build = env.buildId
-        val s = state.load()
-        val current = runCatching { keys.current() }.getOrNull()
+        val current = try {
+            keys.current()
+        } catch (e: Exception) {
+            // The Keystore or the pointer cannot tell whether there is a key: nothing is made or replaced on a guess.
+            mayPass()
+            return
+        }
         if (current != null) keyReady.complete(Unit)
+        // A state that cannot be read throws: no attest on a guess of what Touchque knows.
+        val s = state.load()
         if (s.attestUnsupported && s.unsupportedBuild == build && now < s.unsupportedUntil) {
             if (current == null) plainKey()
             return
@@ -102,19 +137,51 @@ internal class Engine(
             if (current == null) plainKey()
             return
         }
-        attest(currentCompleted = completed)
+        attest(hadKey = current != null, currentCompleted = completed)
     }
 
-    /** A sealed key that is never attested (no challenge, so no certificate chain), as the current key. */
+    /**
+     * A sealed key that is never attested (no challenge, so no certificate
+     * chain), as the current key; called only when the current slot is known
+     * to be empty. Not while a key that could not be saved waits for its back-off.
+     */
     private fun plainKey() {
-        runCatching {
-            keys.generate(null)
-            keys.promote()
+        val s = state.load()
+        if (!(s.keyNotSaved && env.nowMs() < s.retryAt)) {
+            val made = runCatching { keys.generate(null) }.isSuccess
+            if (made) promoteNew()
         }
         keyReady.complete(Unit)
     }
 
-    private suspend fun attest(currentCompleted: Boolean) {
+    /**
+     * The key [KeyBackend.generate] made becomes the current one. When it
+     * cannot (its pointer cannot be written), it is dropped, the current key
+     * (if any) stays, and the next try waits on the back-off: false.
+     */
+    private fun promoteNew(): Boolean {
+        try {
+            keys.promote()
+        } catch (e: Exception) {
+            discardNew()
+            val s = state.load()
+            val n = s.failures + 1
+            state.save(s.copy(failures = n, retryAt = env.nowMs() + backoff(n), keyNotSaved = true))
+            return false
+        }
+        val s = state.load()
+        if (s.keyNotSaved) state.save(s.copy(keyNotSaved = false))
+        return true
+    }
+
+    /** Drops a new key that was not promoted; one left behind never seals, and the next generate replaces it. */
+    private fun discardNew() {
+        runCatching { keys.discard() }
+    }
+
+    /** [hadKey]: the current slot held a key when the attest was decided (never read again here). */
+    private suspend fun attest(hadKey: Boolean, currentCompleted: Boolean) {
+        var hasCurrent = hadKey
         for (attempt in 1..2) {
             val last = attempt == 2
             val challenge = try {
@@ -129,7 +196,6 @@ internal class Engine(
                 ensureKey()
                 return
             }
-            val hadKey = runCatching { keys.current() }.getOrNull() != null
             val generated = try {
                 keys.generate(Report.attestChallenge(siteKey, challenge))
             } catch (e: Exception) {
@@ -138,27 +204,28 @@ internal class Engine(
                 return
             }
             // The first key seals at once; a later one waits for the answer.
-            val promoted = !hadKey
+            val promoted = !hasCurrent
             if (promoted) {
-                keys.promote()
+                if (!promoteNew()) return
+                hasCurrent = true
                 keyReady.complete(Unit)
             }
             val chain = generated.certChain
             if (chain == null || !chainFits(chain)) {
                 // A key without a chain Touchque can read: the Keystore cannot attest it.
-                if (!promoted) keys.discard()
+                if (!promoted) discardNew()
                 keystoreFailed(null)
                 return
             }
             val answer = try {
                 net { api.attest(challenge, chain, NET_TIMEOUT_MS) }
             } catch (e: IOException) {
-                if (!promoted) keys.discard()
+                if (!promoted) discardNew()
                 if (!last) continue
                 mayPass()
                 return
             } catch (e: ApiStatusException) {
-                if (!promoted) keys.discard()
+                if (!promoted) discardNew()
                 when {
                     e.status == 429 -> retryAfter(e)
                     (e.code == "attest_unchallenged" || e.status >= 500) && !last -> continue
@@ -177,18 +244,19 @@ internal class Engine(
         val now = env.nowMs()
         val s = state.load()
         val cleared = s.copy(
-            retryAt = 0, failures = 0, keystoreFailures = 0, attestUnavailable = false,
+            retryAt = 0, failures = 0, keystoreFailures = 0, attestUnavailable = false, keyNotSaved = false,
             attestUnsupported = false, unsupportedBuild = null, unsupportedUntil = 0,
             backoffUntil = if (answer.attested) 0 else now + DAY_MS,
         )
         val replace = promoted || answer.attested || !currentCompleted
         if (!replace) {
             // Touchque rejected the new key: the current one, which it already knows, stays.
-            keys.discard()
+            discardNew()
             state.save(cleared.copy(completedBuild = env.buildId))
             return
         }
-        if (!promoted) keys.promote()
+        // The answer is about the new key: it counts only once that key is the current one.
+        if (!promoted && !promoteNew()) return
         val t = tag(generated.jwk)
         state.save(cleared.copy(attestedFor = if (answer.attested) t else null, completedFor = t, completedBuild = env.buildId))
     }
@@ -218,8 +286,14 @@ internal class Engine(
         }
     }
 
+    /** A plain key when the current slot is known to be empty (a Keystore error is not an empty slot). */
     private fun ensureKey() {
-        if (runCatching { keys.current() }.getOrNull() == null) plainKey()
+        val empty = try {
+            keys.current() == null
+        } catch (e: Exception) {
+            false
+        }
+        if (empty) plainKey()
     }
 
     private fun retryAfter(e: ApiStatusException) {
@@ -251,17 +325,59 @@ internal class Engine(
     private suspend fun <T> net(block: () -> T): T = background(block).await()
 
     /**
-     * Replaces a current key that cannot sign with a new plain key (attested
-     * afterwards by [prepare]). Signs twice first: one failure is not enough.
+     * Replaces a current key that can never sign again with a new plain key
+     * (attested afterwards by [prepare]). Signs twice first: one failure is not
+     * enough, and an error that may pass (a busy Keystore) replaces it only
+     * when [stuck] (it kept failing for a day, see [signStuck]).
      */
-    private suspend fun repairKey() = attestLock.withLock {
+    private suspend fun repairKey(stuck: Boolean) = KEY_WORK.withLock {
+        if (retired) return@withLock
         runCatching {
-            if (keys.current() != null && keys.sign(PROBE) == null && keys.sign(PROBE) == null) {
+            if (keys.current() == null) return@runCatching
+            val (sig, forGood) = signTwice(PROBE)
+            if (sig == null && (forGood || stuck)) {
                 keys.deleteCurrent()
                 keys.generate(null)
-                keys.promote()
+                promoteNew()
             }
         }
+    }
+
+    /**
+     * Signs with the current key, at most twice: the signature, else whether
+     * both failures were for good (no key under the current alias any more, or
+     * the Keystore says the key can never sign).
+     */
+    private fun signTwice(message: ByteArray): Pair<Signed?, Boolean> {
+        var forGood = true
+        repeat(2) {
+            try {
+                keys.sign(message)?.let { return it to false }
+            } catch (e: Exception) {
+                if (!runCatching { keys.isPermanent(e) }.getOrDefault(false)) forGood = false
+            }
+        }
+        return null to forGood
+    }
+
+    /**
+     * Records that [key] could not seal a report with an error that may pass;
+     * true once it failed [SIGN_STUCK_AFTER] reports in a row over at least a
+     * day. The record is per key: a new key starts again.
+     */
+    private fun signStuck(key: P256.Jwk): Boolean {
+        val now = env.nowMs()
+        var stuck = false
+        runCatching {
+            state.update { s ->
+                val same = s.signFailingKey == key.thumbprint
+                val n = if (same) s.signFailures + 1 else 1
+                val since = if (same) s.signFailingSince else now
+                stuck = n >= SIGN_STUCK_AFTER && now - since >= DAY_MS
+                s.copy(signFailingKey = key.thumbprint, signFailures = n, signFailingSince = since)
+            }
+        }
+        return stuck
     }
 
     /**
@@ -280,7 +396,7 @@ internal class Engine(
         withTimeoutOrNull(timeoutMs / 2) { keyReady.await() }
         val ch = challenge.await()
 
-        val s = state.load()
+        val s = runCatching { state.load() }.getOrDefault(AttestState())
         val base = Flags.compute(env.probe(), keyPending = false)
         val iat = env.nowMs() / 1000
         val nonce = Report.newNonce()
@@ -301,19 +417,24 @@ internal class Engine(
         var key = runCatching { keys.current() }.getOrNull()
         var repaired = false
         var repairPending = false
+        var stuck = false
         while (key != null) {
             val text = bodyOf(keyPending = false, attestUnavailable = unavailableFor(key))
             val message = Report.sealMessage(aud, iat, nonce, text).toByteArray(Charsets.UTF_8)
-            val sig = keys.sign(message) ?: keys.sign(message)
+            val (sig, forGood) = signTwice(message)
             if (sig != null) {
                 signed = sig
                 bodyText = text
+                if (s.signFailingKey != null) runCatching { state.update { it.copy(signFailingKey = null, signFailures = 0, signFailingSince = 0) } }
                 break
             }
             if (repaired) break
-            // The key exists but cannot sign (for example after a Keystore reset): a new one, within the time left.
+            // An error that may pass (a busy Keystore): this report goes unsealed and the key stays, unless it kept failing for a day.
+            stuck = !forGood && signStuck(key)
+            if (!forGood && !stuck) break
+            // The key exists but can never sign again (for example after a Keystore reset): a new one, within the time left.
             repaired = true
-            repairPending = withTimeoutOrNull((timeoutMs / 2 - elapsedMs()).coerceAtLeast(1)) { repairKey() } == null
+            repairPending = withTimeoutOrNull((timeoutMs / 2 - elapsedMs()).coerceAtLeast(1)) { repairKey(stuck) } == null
             key = runCatching { keys.current() }.getOrNull()
         }
         val sealedBody = bodyText
@@ -324,7 +445,7 @@ internal class Engine(
         val answer = net { api.identify(envelope, remaining()) }
         when {
             repaired -> scope.launch(io) {
-                if (repairPending) repairKey()
+                if (repairPending) repairKey(stuck)
                 prepare(needed = false)
             }
             answer.attestNeeded && signed != null -> scope.launch(io) { prepare(needed = true) }
@@ -339,6 +460,12 @@ internal class Engine(
         const val WEEK_MS = 7 * DAY_MS
         const val DEFAULT_RETRY_AFTER_MS = 60_000L
         const val UNSUPPORTED_AFTER = 3
+
+        /** Reports in a row (over at least a day) a key must fail to seal with errors that may pass before it is replaced. */
+        const val SIGN_STUCK_AFTER = 3
+
+        /** The one lock of the key work (warm-up, attest, repair) of every engine in the process. */
+        private val KEY_WORK = Mutex()
         private val PROBE = "touchque-device-risk:sign-check".toByteArray(Charsets.UTF_8)
 
         /** The wait after [n] failures in a row: none (the next start), then 1 hour doubling, at most 1 day. */

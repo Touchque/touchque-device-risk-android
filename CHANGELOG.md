@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file. The
 format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses plain semantic version tags (`1.0.0`, no `v`).
 
+## [1.0.1] — 2026-11-29
+
+### Fixed
+- A seal key Touchque already attested is no longer replaced when the small file that names the current key cannot be read for a moment (for example when the app has too many files open) or was left empty by a power loss. While the file cannot be read, the SDK uses the key Touchque knows (from its attest state) and does not write the file; with no such key it changes nothing and that report goes unsealed with `key_pending`. A file left empty or garbled is decided by the keys themselves (the key Touchque knows, else the older key) and written again; two keys of the same age no longer leave the seal key stuck.
+- The file that names the current key is now flushed to the disk before it replaces the old one, and is never deleted. If it cannot be written, the current key stays the current one and the new key is dropped; the SDK tries again later on its usual back-off instead of making and attesting a new key on every start. Until then, reports go unsealed with `key_pending`, as before. When the folder cannot be flushed, the replaced key is kept as a spare until the next new key, so a power loss cannot leave the file naming a deleted key.
+- The SDK's attest state is now written the same way (flushed, then renamed in one step), and a state file that cannot be read is no longer taken for an empty one: no attest replaces the key until it can be read again.
+- A busy or failing Keystore is no longer taken for a missing key. The SDK makes, replaces or deletes a key only when it knows the key is missing or can never sign again; otherwise that report goes unsealed with `key_pending` and the key stays. A key that still cannot seal three reports in a row over at least a day is replaced all the same, so a Keystore that never says the key is gone for good (for example before Android 13) cannot leave reports unsealed for good. On Android 12, where the Keystore wraps a system error as an unrecoverable key, that error alone no longer replaces the key.
+- When a new key is attested beside a known one, a Keystore error while reading the known key no longer throws the known key away if Touchque rejects the new one.
+- Calling `configure` again with another site key no longer lets the previous configuration's key work run at the same time as the new one's: all key work in the app's process now waits its turn, and the replaced configuration starts no new key work (work it already started finishes first). `identify` on the new configuration no longer waits for that work when a seal key already exists. The SDK is meant for one process of your app.
+
 ## [1.0.0] — 2026-11-29
 
 First release of the Touchque Device Risk SDK for Android (`com.touchque:touchque-device-risk-android:1.0.0`).
@@ -27,4 +37,5 @@ First release of the Touchque Device Risk SDK for Android (`com.touchque:touchqu
 - The AAR asks apps for compileSdk 34 (was 36).
 - The POM names the developer by id and name only.
 
+[1.0.1]: https://github.com/Touchque/touchque-device-risk-android/releases/tag/1.0.1
 [1.0.0]: https://github.com/Touchque/touchque-device-risk-android/releases/tag/1.0.0

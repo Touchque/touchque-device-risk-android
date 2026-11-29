@@ -1,6 +1,9 @@
 package com.touchque.devicerisk.internal
 
 import java.io.File
+import java.io.StringReader
+import java.io.StringWriter
+import java.nio.file.NoSuchFileException
 import java.util.Properties
 
 /**
@@ -29,38 +32,88 @@ internal data class AttestState(
     val attestUnavailable: Boolean = false,
     /** The Keystore cannot attest on this device (three failures in a row): tested again after an OS update or a week. */
     val attestUnsupported: Boolean = false,
+    /** A new key could not become the current one (its pointer could not be written): no plain key either before retryAt. */
+    val keyNotSaved: Boolean = false,
     /** The build that was current when attestUnsupported was set. */
     val unsupportedBuild: String? = null,
     /** When attestUnsupported is tested again on the same build. */
     val unsupportedUntil: Long = 0,
-)
+    /** The thumbprint of the current key while its signatures fail with errors that may pass. */
+    val signFailingKey: String? = null,
+    /** Reports in a row that key could not seal. */
+    val signFailures: Int = 0,
+    /** When that key first failed to seal. */
+    val signFailingSince: Long = 0,
+) {
+    /** The thumbprints of the keys Touchque knows: the attested key and the key whose attest completed. */
+    fun knownKeys(): Set<String> = setOfNotNull(attestedFor, completedFor).map { it.substringBefore('|') }.toSet()
+}
 
 internal interface StateStore {
+    /** The saved state, or AttestState() when nothing was saved yet. Throws when the state cannot be read. */
     fun load(): AttestState
+
     fun save(state: AttestState)
+
+    /** Loads, changes and saves the state in one step (no other load or save in between). */
+    fun update(change: (AttestState) -> AttestState)
 }
 
 internal class MemoryStateStore(private var state: AttestState = AttestState()) : StateStore {
+    @Synchronized
     override fun load() = state
+
+    @Synchronized
     override fun save(state: AttestState) {
         this.state = state
+    }
+
+    @Synchronized
+    override fun update(change: (AttestState) -> AttestState) {
+        state = change(state)
     }
 }
 
 /**
  * A small properties file under noBackupFilesDir (never in a backup, never
  * restored onto another device). [folder] is resolved on first use, so making
- * the store touches no disk.
+ * the store touches no disk. It is written as the seal key's pointer is: a
+ * temporary file flushed to the disk, renamed over the file in one atomic
+ * step, then the folder flushed, so a power loss leaves the old state or the
+ * new one. A file that cannot be read is an error, not an empty state: the
+ * attest waits instead of replacing a key Touchque knows.
  */
-internal class FileStateStore(private val folder: Lazy<File>) : StateStore {
-    private val dir get() = folder.value
-    private val file get() = File(dir, "attest.properties")
+internal class FileStateStore(
+    private val folder: Lazy<File>,
+    private val files: PointerFiles = DiskPointerFiles,
+) : StateStore {
+    private companion object {
+        /** One lock for the whole process: a second configure makes a second store over the same file. */
+        val LOCK = Any()
+        const val NAME = "attest.properties"
+    }
 
-    @Synchronized
-    override fun load(): AttestState = runCatching {
-        if (!file.exists()) return AttestState()
-        val p = Properties().apply { file.inputStream().use { load(it) } }
-        AttestState(
+    private val dir get() = folder.value
+    private val file get() = File(dir, NAME)
+
+    override fun load(): AttestState = synchronized(LOCK) { read() }
+
+    override fun save(state: AttestState): Unit = synchronized(LOCK) {
+        runCatching { write(state) }
+    }
+
+    override fun update(change: (AttestState) -> AttestState): Unit = synchronized(LOCK) {
+        write(change(read()))
+    }
+
+    private fun read(): AttestState {
+        val text = try {
+            files.read(file)
+        } catch (e: NoSuchFileException) {
+            return AttestState()
+        }
+        val p = Properties().apply { load(StringReader(text)) }
+        return AttestState(
             attestedFor = p.getProperty("attestedFor"),
             completedFor = p.getProperty("completedFor"),
             completedBuild = p.getProperty("completedBuild"),
@@ -71,35 +124,40 @@ internal class FileStateStore(private val folder: Lazy<File>) : StateStore {
             keystoreFailures = p.getProperty("keystoreFailures")?.toIntOrNull() ?: 0,
             attestUnavailable = p.getProperty("attestUnavailable") == "true",
             attestUnsupported = p.getProperty("attestUnsupported") == "true",
+            keyNotSaved = p.getProperty("keyNotSaved") == "true",
             unsupportedBuild = p.getProperty("unsupportedBuild"),
             unsupportedUntil = p.getProperty("unsupportedUntil")?.toLongOrNull() ?: 0,
+            signFailingKey = p.getProperty("signFailingKey"),
+            signFailures = p.getProperty("signFailures")?.toIntOrNull() ?: 0,
+            signFailingSince = p.getProperty("signFailingSince")?.toLongOrNull() ?: 0,
         )
-    }.getOrDefault(AttestState())
+    }
 
-    @Synchronized
-    override fun save(state: AttestState) {
-        runCatching {
-            dir.mkdirs()
-            val p = Properties()
-            state.attestedFor?.let { p.setProperty("attestedFor", it) }
-            state.completedFor?.let { p.setProperty("completedFor", it) }
-            state.completedBuild?.let { p.setProperty("completedBuild", it) }
-            p.setProperty("backoffUntil", state.backoffUntil.toString())
-            p.setProperty("retryAfterUntil", state.retryAfterUntil.toString())
-            p.setProperty("retryAt", state.retryAt.toString())
-            p.setProperty("failures", state.failures.toString())
-            p.setProperty("keystoreFailures", state.keystoreFailures.toString())
-            p.setProperty("attestUnavailable", state.attestUnavailable.toString())
-            p.setProperty("attestUnsupported", state.attestUnsupported.toString())
-            state.unsupportedBuild?.let { p.setProperty("unsupportedBuild", it) }
-            p.setProperty("unsupportedUntil", state.unsupportedUntil.toString())
-            val tmp = File(dir, "attest.properties.tmp")
-            tmp.outputStream().use { p.store(it, null) }
-            if (!tmp.renameTo(file)) {
-                file.delete()
-                tmp.renameTo(file)
-            }
-        }
+    private fun write(state: AttestState) {
+        val d = dir
+        if (!d.isDirectory && d.mkdirs()) d.parentFile?.let { runCatching { files.syncFolder(it) } }
+        val p = Properties()
+        state.attestedFor?.let { p.setProperty("attestedFor", it) }
+        state.completedFor?.let { p.setProperty("completedFor", it) }
+        state.completedBuild?.let { p.setProperty("completedBuild", it) }
+        p.setProperty("backoffUntil", state.backoffUntil.toString())
+        p.setProperty("retryAfterUntil", state.retryAfterUntil.toString())
+        p.setProperty("retryAt", state.retryAt.toString())
+        p.setProperty("failures", state.failures.toString())
+        p.setProperty("keystoreFailures", state.keystoreFailures.toString())
+        p.setProperty("attestUnavailable", state.attestUnavailable.toString())
+        p.setProperty("attestUnsupported", state.attestUnsupported.toString())
+        p.setProperty("keyNotSaved", state.keyNotSaved.toString())
+        state.unsupportedBuild?.let { p.setProperty("unsupportedBuild", it) }
+        p.setProperty("unsupportedUntil", state.unsupportedUntil.toString())
+        state.signFailingKey?.let { p.setProperty("signFailingKey", it) }
+        p.setProperty("signFailures", state.signFailures.toString())
+        p.setProperty("signFailingSince", state.signFailingSince.toString())
+        val text = StringWriter().also { p.store(it, null) }.toString()
+        val tmp = File(d, "$NAME.tmp")
+        files.writeSynced(tmp, text)
+        files.replace(tmp, file)
+        runCatching { files.syncFolder(d) }
     }
 }
 

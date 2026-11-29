@@ -48,8 +48,12 @@ object TouchqueDeviceRisk {
     /**
      * Sets your workspace's Device risk site key (dashboard → Device risk →
      * Settings) and starts preparing the seal key in the background. Call it
-     * once, early (Application.onCreate). Only the application context is kept.
-     * It returns at once: it does no disk or Keystore work on the calling thread.
+     * once, early (Application.onCreate), in your app's main process: the SDK
+     * keeps its key and state for one process. Only the application context is
+     * kept. It returns at once: it does no disk or Keystore work on the calling
+     * thread. Calling it again with another site key or apiBase replaces the
+     * configuration; the previous one starts no new key work, and key work it
+     * already started (an attest under way) finishes first.
      *
      * @param apiBase Touchque's API. Release builds accept only https on
      *   touchque.com or a subdomain of it; a debuggable app also accepts any
@@ -80,6 +84,8 @@ object TouchqueDeviceRisk {
                 env = env,
                 scope = scope,
             )
+            // The replaced engine starts no more key work; work it already started finishes first (one lock).
+            current?.retire()
             engine = next
             next.start()
         }
