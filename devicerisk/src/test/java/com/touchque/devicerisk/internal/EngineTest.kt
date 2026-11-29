@@ -2,13 +2,14 @@ package com.touchque.devicerisk.internal
 
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
+import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -20,13 +21,17 @@ import org.junit.Assert.fail
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import org.junit.rules.Timeout
 import java.io.File
 import java.io.IOException
 import java.security.KeyPair
 import java.security.ProviderException
 import java.security.interfaces.ECPublicKey
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * A Keystore stand-in with the two slots of KeystoreSealKey: software keys, a
@@ -133,9 +138,19 @@ private class FakeEnv(var now: Long = 1_795_683_600_000L, var probe: DeviceProbe
     override fun nowMs() = now
 }
 
+/**
+ * The Engine's rules over fakes. Every engine's background work (the warm-up, the network calls, and the attest or
+ * repair that identify launches after its answer) is a child of [work]: a test that checks such work first waits for
+ * it with [settle], so each check reads what that work wrote (a happens-before edge, whatever thread it ran on), and
+ * no work outlives its test to hold the process-wide key work lock in the next one. Waits on other threads are on
+ * real state, never on a sleep or the clock; [timeout] bounds every wait.
+ */
 class EngineTest {
     @get:Rule
     val tmp = TemporaryFolder()
+
+    @get:Rule
+    val timeout: Timeout = Timeout.builder().withTimeout(120, TimeUnit.SECONDS).withLookingForStuckThread(true).build()
 
     private val siteKey = Vectors.obj("testEnvironment").getString("siteKey")
     private val rk = Vectors.json.getJSONObject("reportKey")
@@ -144,6 +159,9 @@ class EngineTest {
     private val state = MemoryStateStore()
     private val env = FakeEnv()
 
+    /** The parent of every engine scope in this test. */
+    private val work = SupervisorJob()
+
     private fun engine(k: KeyBackend = keys, st: StateStore = state) = Engine(
         siteKey = siteKey,
         apiBase = "https://api.touchque.com",
@@ -151,11 +169,29 @@ class EngineTest {
         keys = k,
         state = st,
         env = env,
-        scope = CoroutineScope(Job() + Dispatchers.Unconfined),
+        scope = CoroutineScope(work + Dispatchers.Unconfined),
         io = Dispatchers.Unconfined,
         reportKey = ReportKey(rk.getString("kid"), Bytes.fromB64url(rk.getString("publicX963B64url"))),
         version = "1.0.0",
     )
+
+    /**
+     * Waits until no background work of any engine is left, including work that work launched. A launch attaches to
+     * [work] before the call that launched it returns, so the work an identify started is waited for.
+     */
+    private suspend fun settle() {
+        while (true) {
+            val running = work.children.toList()
+            if (running.isEmpty()) return
+            running.joinAll()
+        }
+    }
+
+    @After
+    fun noWorkOutlivesItsTest() {
+        runBlocking { settle() }
+        work.cancel()
+    }
 
     @Test
     fun attestsAtOnceAndKeepsTheAttestedKey() = runBlocking {
@@ -326,7 +362,7 @@ class EngineTest {
         keys.transient = { true }
         keys.failures += ProviderException("Failed to generate key pair.")
         val e = engine()
-        e.start()
+        e.start().join()
         assertEquals(2, keys.challenges.size)
         assertNotNull(keys.challenges[0])
         assertNull(keys.challenges[1])
@@ -431,7 +467,7 @@ class EngineTest {
     @Test
     fun identifySendsASealedEncryptedAppReport() = runBlocking {
         val e = engine()
-        e.start()
+        e.start().join()
         val out = e.identify("sign_up", 5000)
         assertEquals(EngineIdentification("dre_1", "tqv_1", 0.93), out)
 
@@ -485,16 +521,17 @@ class EngineTest {
     @Test
     fun aKeyThatCannotSignIsReplacedNotLeftUnsealed() = runBlocking {
         val e = engine()
-        e.start()
+        e.start().join()
         val old = keys.thumbprint()
         keys.broken = true
         e.identify("sign_in", 5000)
+        // The replacement is attested in the background: wait for that work before reading what it wrote.
+        settle()
         val (body, seal) = lastReport()
         assertNotNull("sealed by the replacement key", seal)
         assertEquals(emptyList<String>(), flags(body))
         assertEquals(1, keys.deleted)
         assertNotEquals(old, keys.thumbprint())
-        // The replacement is attested in the background.
         assertEquals(2, server.count("attest"))
         assertTrue(state.load().attestedFor!!.startsWith(keys.thumbprint() + "|"))
         // A key that signs is never replaced.
@@ -505,7 +542,7 @@ class EngineTest {
     @Test
     fun withoutAChallengeThereIsNoReport() = runBlocking {
         val e = engine()
-        e.start()
+        e.start().join()
         server.challengeScript += { throw IOException("connection reset") }
         try {
             e.identify("sign_in", 5000)
@@ -528,10 +565,11 @@ class EngineTest {
     @Test
     fun attestNeededInTheAnswerReattestsInTheBackground() = runBlocking {
         val e = engine()
-        e.start()
+        e.start().join()
         val before = keys.current()!!.thumbprint
         server.identifyAnswer = { FakeServer.ok("""{"requestId":"dre_2","visitorId":"tqv_2","confidence":0.5,"attest":"needed"}""") }
         e.identify("sign_in", 5000)
+        settle()
         assertEquals(2, server.count("attest"))
         assertNotEquals(before, keys.current()!!.thumbprint)
     }
@@ -539,7 +577,7 @@ class EngineTest {
     @Test
     fun serverRefusalsCarryStatusAndCode() = runBlocking {
         val e = engine()
-        e.start()
+        e.start().join()
         server.identifyAnswer = { FakeServer.status(403, "app_not_listed") }
         try {
             e.identify("sign_in", 5000)
@@ -561,7 +599,7 @@ class EngineTest {
     @Test
     fun aRedirectIsRefusedNotFollowed() = runBlocking {
         val e = engine()
-        e.start()
+        e.start().join()
         server.identifyAnswer = { HttpResponse(302, "", null) }
         try {
             e.identify("sign_in", 5000)
@@ -605,15 +643,17 @@ class EngineTest {
                 keys = recordingKeys,
                 state = recordingState,
                 env = env,
-                scope = CoroutineScope(SupervisorJob() + io),
+                scope = CoroutineScope(work + io),
                 io = io,
                 reportKey = ReportKey(rk.getString("kid"), Bytes.fromB64url(rk.getString("publicX963B64url"))),
                 version = "1.0.0",
             )
             val caller = Thread.currentThread()
             e.start().join()
+            settle()
             calls.clear()
             e.identify("sign_in", 5000)
+            settle()
             assertTrue("a sealed report", lastReport().second != null)
             val made = calls.map { it.first }.toSet()
             for (call in listOf("probe", "traits", "androidId", "sid", "keys.current", "keys.sign", "state.load", "post")) {
@@ -623,21 +663,26 @@ class EngineTest {
             assertEquals("calls off the io thread", emptyList<String>(), calls.filter { it.second !in ioThreads }.map { it.first })
             assertTrue("no call on the caller's thread", calls.none { it.second === caller })
         } finally {
+            settle()
             pool.shutdownNow()
         }
     }
 
     @Test
     fun theTimeoutHoldsWhileASocketIgnoresInterrupts() = runBlocking {
-        // A blocking read that, like a real socket read, ignores Thread.interrupt.
-        fun stuck(ms: Long): HttpResponse {
-            val until = System.nanoTime() + ms * 1_000_000
-            while (System.nanoTime() < until) {
+        // A blocking read that, like a real socket read, ignores Thread.interrupt: it hangs until the test lets it go
+        // (or a cap far beyond the timeout), and counts the reads that ended.
+        val letGo = CountDownLatch(1)
+        val ended = AtomicInteger()
+        fun stuck(): HttpResponse {
+            val until = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
+            while (letGo.count > 0 && System.nanoTime() < until) {
                 try {
-                    Thread.sleep(5)
+                    letGo.await(until - System.nanoTime(), TimeUnit.NANOSECONDS)
                 } catch (_: InterruptedException) {
                 }
             }
+            ended.incrementAndGet()
             return FakeServer.ok("{}")
         }
         val e = Engine(
@@ -647,22 +692,31 @@ class EngineTest {
             keys = keys,
             state = state,
             env = env,
-            scope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+            scope = CoroutineScope(work + Dispatchers.IO),
             io = Dispatchers.IO,
             reportKey = ReportKey(rk.getString("kid"), Bytes.fromB64url(rk.getString("publicX963B64url"))),
             version = "1.0.0",
         )
         keys.generate(null)
         keys.promote()
-        // The challenge hangs, then the report hangs: each identify still ends at its timeout.
-        server.challengeScript.addLast { stuck(3_000) }
-        for (case in listOf("challenge", "report")) {
-            if (case == "report") server.identifyAnswer = { stuck(3_000) }
-            val started = System.nanoTime()
-            val out = runCatching { withTimeout(400) { e.identify("sign_in", 400) } }
-            val elapsed = (System.nanoTime() - started) / 1_000_000
-            assertTrue("$case: ${out.exceptionOrNull()}", out.exceptionOrNull() is TimeoutCancellationException)
-            assertTrue("$case took $elapsed ms", elapsed < 1_500)
+        // The warm-up first: the key is ready, so identify never waits for it.
+        e.start().join()
+        settle()
+        try {
+            // The challenge hangs, then the report hangs: each identify still ends at its timeout, while the read hangs.
+            server.challengeScript.addLast { stuck() }
+            for (case in listOf("challenge", "report")) {
+                if (case == "report") server.identifyAnswer = { stuck() }
+                val started = System.nanoTime()
+                val out = runCatching { withTimeout(400) { e.identify("sign_in", 400) } }
+                val elapsed = (System.nanoTime() - started) / 1_000_000
+                assertTrue("$case: ${out.exceptionOrNull()}", out.exceptionOrNull() is TimeoutCancellationException)
+                assertEquals("$case: identify returned while the read still hung", 0, ended.get())
+                assertTrue("$case took $elapsed ms", elapsed < 15_000)
+            }
+        } finally {
+            letGo.countDown()
+            settle()
         }
     }
 
@@ -833,12 +887,13 @@ class EngineTest {
         val old = pointedKey()!!
         keystore.broken += oldAlias
         e.identify("sign_in", 5000)
+        // The replacement is attested in the background and becomes the current key: wait for that work.
+        settle()
         val (body, seal) = lastReport()
         assertNotNull("sealed by the replacement key", seal)
         assertEquals(emptyList<String>(), flags(body))
         assertNotEquals(old, sealedBy(seal))
         assertTrue(oldAlias in keystore.deleted)
-        // The replacement is attested in the background and becomes the current key.
         assertEquals(2, server.count("attest"))
         assertEquals(attestedKeys().last(), pointedKey())
         assertEquals(tagOf(pointedKey()!!), state.load().attestedFor)
@@ -941,7 +996,8 @@ class EngineTest {
         val k1 = attestedFirstKey()
         keystore.faults.fail("publicJwk")
         val e = engine(sealKeys())
-        e.prepare(needed = false)
+        // The warm-up cannot read the key, and still ends: identify does not wait for a key.
+        e.start().join()
         e.identify("sign_in", 5000)
         val (body, seal) = lastReport()
         assertNull("the key cannot be read: unsealed this time", seal)
@@ -980,11 +1036,16 @@ class EngineTest {
         keystore.brokenError = { java.security.UnrecoverableKeyException("Failed to obtain information about key") }
         keystore.broken += alias
         val e = engine(sealKeys())
+        e.start().join()
         e.identify("sign_in", 5000)
+        // The replacement is attested in the background (a new key beside it): wait for that work.
+        settle()
         val seal = lastReport().second
         assertNotNull(seal)
         assertNotEquals(k1, sealedBy(seal))
         assertTrue(alias in keystore.deleted)
+        assertEquals(2, server.count("attest"))
+        assertEquals(attestedKeys().last(), pointedKey())
         assertEquals(tagOf(pointedKey()!!), state.load().attestedFor)
     }
 
@@ -995,7 +1056,9 @@ class EngineTest {
         keystore.faults.fail("sign", times = 1)
         keystore.transientError = { java.security.UnrecoverableKeyException("Failed to obtain information about key") }
         val e = engine(sealKeys())
+        e.start().join()
         e.identify("sign_in", 5000)
+        settle()
         assertEquals(k1, sealedBy(lastReport().second))
         assertEquals(emptyList<String>(), keystore.deleted)
     }
@@ -1017,7 +1080,8 @@ class EngineTest {
     fun keystoreAPointerThatCannotBeWrittenBacksOffAndSendsUnsealedReports() = runBlocking {
         sealFiles.faults.fail("replace")
         val e = engine(sealKeys())
-        e.prepare(needed = false)
+        // The warm-up: its key cannot become the current one, and it still ends, so identify does not wait for a key.
+        e.start().join()
         assertEquals(1, server.count("challenge"))
         assertEquals("the first key is not attested when it cannot become the current key", 0, server.count("attest"))
         assertEquals(1, state.load().failures)
@@ -1137,6 +1201,8 @@ class EngineTest {
         e.prepare(needed = false)
         server.identifyAnswer = { FakeServer.ok("""{"requestId":"dre_2","visitorId":"tqv_2","confidence":0.5,"attest":"needed"}""") }
         e.identify("sign_in", 5000)
+        // attest:"needed" attests a new key in the background: wait for that work.
+        settle()
         assertEquals(k1, sealedBy(lastReport().second))
         assertEquals(2, server.count("attest"))
         val k2 = attestedKeys().last()
@@ -1158,22 +1224,27 @@ class EngineTest {
             keys = sealKeys(),
             state = state,
             env = env,
-            scope = CoroutineScope(Job() + Dispatchers.Unconfined),
+            scope = CoroutineScope(work + Dispatchers.Unconfined),
             io = Dispatchers.Unconfined,
             reportKey = ReportKey(rk.getString("kid"), Bytes.fromB64url(rk.getString("publicX963B64url"))),
             version = "1.0.0",
         )
         var worker: Thread? = null
+        var waited = false
         var generatedDuringAttest = -1
         server.attestScript += {
+            // The second engine's warm-up while the first one attests: it must wait for the key work lock (its first
+            // step), so its thread parks there; without the lock it would run to its end at once.
             worker = Thread { runBlocking { other.prepare(needed = false) } }.also { it.start() }
-            Thread.sleep(300)
+            waited = awaitParkedOrEnded(worker!!)
             generatedDuringAttest = keystore.generated.size
             FakeServer.ok("""{"attested":true}""")
         }
         engine(sealKeys()).prepare(needed = false)
-        worker!!.join(5_000)
-        assertEquals("the second engine waited for the first one's attest", 1, generatedDuringAttest)
+        worker!!.join()
+        settle()
+        assertTrue("the second engine waited for the first one's attest", waited)
+        assertEquals("no key work of the second engine during the first one's attest", 1, generatedDuringAttest)
         assertEquals(2, server.count("attest"))
         // The second engine then attested its own key for its workspace; keys, pointer and state agree.
         val last = attestedKeys().last()
@@ -1203,6 +1274,7 @@ class EngineTest {
         keystore.faults.fail("delete", times = 1, after = 1)
         server.identifyAnswer = { FakeServer.ok("""{"requestId":"dre_2","visitorId":"tqv_2","confidence":0.5,"attest":"needed"}""") }
         e.identify("sign_in", 5000)
+        settle()
         server.identifyAnswer = { FakeServer.ok("""{"requestId":"dre_1","visitorId":"tqv_1","confidence":0.93}""") }
         val k2 = attestedKeys().last()
         assertNotEquals(k1, k2)
@@ -1216,12 +1288,14 @@ class EngineTest {
         val f = engine(sealKeys())
         f.prepare(needed = false)
         f.identify("sign_in", 5000)
+        settle()
         lastReport().second?.let { assertEquals("never sealed by the replaced key", k2, sealedBy(it)) }
         assertEquals("the pointer is never rewritten on a read fault", KeystoreSealKey.ALIAS, sealPointer())
         // And the start after it.
         val g = engine(sealKeys())
         g.prepare(needed = false)
         g.identify("sign_in", 5000)
+        settle()
         assertEquals("no extra attest", attests, server.count("attest"))
         assertEquals("the attested key is kept", k2, keystore.thumbprintOf(KeystoreSealKey.ALIAS))
         assertEquals(k2, sealedBy(lastReport().second))
@@ -1238,13 +1312,17 @@ class EngineTest {
         val e = engine(sealKeys())
         e.prepare(needed = false)
         e.identify("sign_in", 5000)
+        settle()
         assertNull(lastReport().second)
         env.now += Engine.HOUR_MS
         e.identify("sign_in", 5000)
+        settle()
         assertNull(lastReport().second)
         assertEquals("not within the first day", emptyList<String>(), keystore.deleted)
         env.now += Engine.DAY_MS
         e.identify("sign_in", 5000)
+        // The replacement is attested in the background: wait for that work.
+        settle()
         val seal = lastReport().second
         assertNotNull("a key that kept failing for a day is replaced", seal)
         assertNotEquals(k1, sealedBy(seal))
@@ -1276,24 +1354,45 @@ class EngineTest {
     @Test
     fun keystoreIdentifyAfterAReconfigureNeverWaitsForTheOldEnginesAttest() = runBlocking {
         rejectedFirstKeyBeforeAnOsUpdate()
-        var elapsed = -1L
+        var waitedForTheKey = true
+        var answer: EngineIdentification? = null
         server.attestScript += {
-            // A configure while the old engine attests: the new engine has a key already.
+            // A configure while the old engine attests (it holds the key work lock until this attest answers): the new
+            // engine has a key already. Over fakes and Unconfined, identify never suspends unless it waits for the key
+            // (here up to half of its timeout, 5 minutes); its warm-up waits for the lock without holding the thread.
+            // So the thread either ends with the answer, or parks in that wait.
             val worker = Thread {
                 runBlocking {
                     val b = engine(sealKeys())
                     b.start()
-                    val started = System.nanoTime()
-                    b.identify("sign_in", 4000)
-                    elapsed = (System.nanoTime() - started) / 1_000_000
+                    answer = b.identify("sign_in", 600_000)
                 }
             }
             worker.start()
-            worker.join(10_000)
+            waitedForTheKey = awaitParkedOrEnded(worker)
+            if (!waitedForTheKey) worker.join()
             FakeServer.ok("""{"attested":true}""")
         }
         engine(sealKeys()).prepare(needed = false)
-        assertTrue("identify waited $elapsed ms for the key", elapsed in 0..1_500)
+        assertFalse("identify waited for the old engine's attest", waitedForTheKey)
+        assertEquals(EngineIdentification("dre_1", "tqv_1", 0.93), answer)
+        settle()
+    }
+
+    /**
+     * Waits (on real state, not on time) until [thread] has ended (false) or is parked in runBlocking because the
+     * coroutine it runs suspended (true). [timeout] bounds the wait.
+     */
+    private fun awaitParkedOrEnded(thread: Thread): Boolean {
+        while (true) {
+            when (thread.state) {
+                Thread.State.TERMINATED -> return false
+                Thread.State.WAITING, Thread.State.TIMED_WAITING ->
+                    if (thread.stackTrace.any { it.methodName == "joinBlocking" }) return true
+                else -> {}
+            }
+            Thread.sleep(1)
+        }
     }
 
     private fun flags(body: JSONObject): List<String> = body.getJSONObject("s").getJSONArray("app").let { a -> (0 until a.length()).map(a::getString) }

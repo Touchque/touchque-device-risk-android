@@ -12,8 +12,10 @@ import org.junit.Assert.fail
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import org.junit.rules.Timeout
 import java.io.File
 import java.security.ProviderException
+import java.util.concurrent.TimeUnit
 
 /** Stands for the process being killed at that point. */
 private class ProcessDied : Error()
@@ -22,6 +24,10 @@ private class ProcessDied : Error()
 class KeystoreSealKeyTest {
     @get:Rule
     val tmp = TemporaryFolder()
+
+    /** Bounds the waits on another thread. */
+    @get:Rule
+    val timeout: Timeout = Timeout.builder().withTimeout(120, TimeUnit.SECONDS).withLookingForStuckThread(true).build()
 
     private val store = MemoryKeystore()
     private val files = FaultyPointerFiles()
@@ -571,18 +577,38 @@ class KeystoreSealKeyTest {
         val other = KeystoreSealKey(lazy { folder }, store, files)
         val generatedBefore = store.generated.size
         var generatedWhileLocked = -1
+        var waited = false
         val worker = Thread { other.generate(null) }
         store.beforeDelete = {
             store.beforeDelete = {}
             worker.start()
-            Thread.sleep(300)
+            // Inside the promote, which holds the lock: the other instance's generate must block on it (its first
+            // step); without the lock it would run to its end at once.
+            waited = awaitBlockedInGenerateOrEnded(worker)
             generatedWhileLocked = store.generated.size
         }
         keys.promote()
-        worker.join(5_000)
-        assertEquals("the other instance waited for the promote", generatedBefore, generatedWhileLocked)
+        worker.join()
+        assertTrue("the other instance waited for the promote", waited)
+        assertEquals("the other instance made no key during the promote", generatedBefore, generatedWhileLocked)
         assertEquals(generatedBefore + 1, store.generated.size)
         assertEquals(ALIAS, pointerText())
         assertEquals(2, store.keys.size)
+    }
+
+    /**
+     * Waits (on real state, not on time) until [thread] has ended (false) or is blocked entering
+     * [KeystoreSealKey.generate]'s lock (true). [timeout] bounds the wait.
+     */
+    private fun awaitBlockedInGenerateOrEnded(thread: Thread): Boolean {
+        while (true) {
+            when (thread.state) {
+                Thread.State.TERMINATED -> return false
+                Thread.State.BLOCKED ->
+                    if (thread.stackTrace.firstOrNull()?.let { it.className == KeystoreSealKey::class.java.name && it.methodName == "generate" } == true) return true
+                else -> {}
+            }
+            Thread.sleep(1)
+        }
     }
 }
