@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file. The
 format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses plain semantic version tags (`1.0.0`, no `v`).
 
+## [1.0.2] — 2026-11-29
+
+### Fixed
+- The SDK counts the reports a busy Keystore could not seal, so it can replace a key that stays stuck for a day. When `identify` finished at the moment the SDK attested its key in the background, or two `identify` calls ran at once, that count or its reset after a good signature could be lost: a stuck key could be replaced one report late, or a key that had recovered could be replaced too early. These changes can no longer overwrite each other.
+- If the SDK cannot read its saved state again right after an attest completes, it now still records the attest's answer instead of dropping it.
+
 ## [1.0.1] — 2026-11-29
 
 ### Fixed
@@ -37,5 +43,6 @@ First release of the Touchque Device Risk SDK for Android (`com.touchque:touchqu
 - The AAR asks apps for compileSdk 34 (was 36).
 - The POM names the developer by id and name only.
 
+[1.0.2]: https://github.com/Touchque/touchque-device-risk-android/releases/tag/1.0.2
 [1.0.1]: https://github.com/Touchque/touchque-device-risk-android/releases/tag/1.0.1
 [1.0.0]: https://github.com/Touchque/touchque-device-risk-android/releases/tag/1.0.0

@@ -13,7 +13,7 @@ plugins {
 }
 
 group = "com.touchque"
-version = "1.0.1"
+version = "1.0.2"
 val sdkVersion = version.toString()
 
 android {

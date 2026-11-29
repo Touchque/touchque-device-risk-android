@@ -32,6 +32,8 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 /**
  * A Keystore stand-in with the two slots of KeystoreSealKey: software keys, a
@@ -87,6 +89,62 @@ private class FakeKeys(var attestationUnsupported: Boolean = false) : KeyBackend
 
     fun thumbprint() = current()!!.thumbprint
 }
+
+/**
+ * [keys] for the race tests, where identify runs on a second thread: one call at a time, signatures that fail with
+ * an error that may pass while [signFails], a pointer that cannot be written while [promoteFails], and
+ * [beforeDiscard] run (outside the lock) before a new key is dropped.
+ */
+private class RaceKeys(private val keys: FakeKeys) : KeyBackend by keys {
+    @Volatile var signFails = false
+    @Volatile var promoteFails = false
+    @Volatile var beforeDiscard: () -> Unit = {}
+
+    override fun current() = synchronized(keys) { keys.current() }
+    override fun generate(attestationChallenge: ByteArray?) = synchronized(keys) { keys.generate(attestationChallenge) }
+    override fun promote() {
+        if (promoteFails) throw IOException("rename failed: EACCES (Permission denied)")
+        synchronized(keys) { keys.promote() }
+    }
+    override fun deleteCurrent() = synchronized(keys) { keys.deleteCurrent() }
+    override fun discard() {
+        beforeDiscard()
+        synchronized(keys) { keys.discard() }
+    }
+    override fun sign(message: ByteArray): Signed? {
+        if (signFails) throw ProviderException("Keystore operation failed: busy")
+        return synchronized(keys) { keys.sign(message) }
+    }
+}
+
+/**
+ * An attest state whose every operation takes [lock], so a test can see a thread waiting for it. Each time the
+ * [watched] thread (the key work's, or one identify's) has read the state, before it writes, [afterWatchedRead] runs
+ * with the count of such reads: after a plain load (the lock released), or inside an atomic change (the lock held).
+ */
+private class InterleavingState(private val inner: StateStore = MemoryStateStore()) : StateStore {
+    val lock = ReentrantLock()
+    @Volatile var watched: Thread? = null
+    @Volatile var afterWatchedRead: (Int) -> Unit = {}
+    private val reads = AtomicInteger()
+
+    private fun read() {
+        if (Thread.currentThread() === watched) afterWatchedRead(reads.incrementAndGet())
+    }
+
+    override fun load(): AttestState = lock.withLock { inner.load() }.also { read() }
+    override fun save(state: AttestState) = lock.withLock { inner.save(state) }
+    override fun update(change: (AttestState) -> AttestState) = lock.withLock { inner.update(change) }
+    override fun tryUpdate(readBefore: AttestState?, change: (AttestState) -> AttestState) = lock.withLock {
+        inner.tryUpdate(readBefore) { s ->
+            read()
+            change(s)
+        }
+    }
+}
+
+/** The longest a race test waits for another thread (below the class's timeout: a deadlock fails, never hangs). */
+private const val WAIT_LIMIT_MS = 60_000L
 
 /** Touchque's identify endpoint, scripted. */
 private class FakeServer : Transport {
@@ -633,6 +691,8 @@ class EngineTest {
             override fun load() = on("state.load") { state.load() }
             override fun save(state: AttestState) = on("state.save") { this@EngineTest.state.save(state) }
             override fun update(change: (AttestState) -> AttestState) = on("state.update") { state.update(change) }
+            override fun tryUpdate(readBefore: AttestState?, change: (AttestState) -> AttestState) =
+                on("state.tryUpdate") { state.tryUpdate(readBefore, change) }
         }
         try {
             val io = pool.asCoroutineDispatcher()
@@ -1377,6 +1437,285 @@ class EngineTest {
         assertFalse("identify waited for the old engine's attest", waitedForTheKey)
         assertEquals(EngineIdentification("dre_1", "tqv_1", 0.93), answer)
         settle()
+    }
+
+    /** An identify on its own thread (as an app calls it while the key work runs); a failure is kept in [failures]. */
+    private fun identifyOnAnotherThread(e: Engine, failures: ConcurrentLinkedQueue<Throwable>): Thread =
+        Thread {
+            try {
+                runBlocking { e.identify("sign_in", 600_000) }
+            } catch (t: Throwable) {
+                failures += t
+            }
+        }.also { it.start() }
+
+    /**
+     * Spins (no sleep) until [thread] has ended or [waiting] says it waits for a lock. Fails after [WAIT_LIMIT_MS]
+     * (a deadlock fails the test instead of hanging it).
+     */
+    private fun awaitEndedOrWaiting(thread: Thread, waiting: (Thread) -> Boolean) {
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(WAIT_LIMIT_MS)
+        while (thread.isAlive && !waiting(thread)) {
+            if (System.nanoTime() - deadline > 0) throw AssertionError("${thread.name} neither ended nor waited for the lock: ${thread.stackTrace.toList()}")
+            Thread.yield()
+        }
+    }
+
+    /** Waits for [thread] to end; fails after [WAIT_LIMIT_MS]. */
+    private fun awaitEnded(thread: Thread) {
+        thread.join(WAIT_LIMIT_MS)
+        if (thread.isAlive) throw AssertionError("${thread.name} did not end: ${thread.stackTrace.toList()}")
+    }
+
+    /** [thread] waits for the state file's lock (not for another monitor, such as RaceKeys'). */
+    private fun waitsForTheStateFile(thread: Thread) =
+        thread.state == Thread.State.BLOCKED && thread.stackTrace.firstOrNull()?.className?.startsWith(FileStateStore::class.java.name) == true
+
+    /**
+     * A change of the attest state by the key work and a sign-failure record of identify, at the same time: identify
+     * runs on another thread exactly when the key work has read the state for the [at]th time (the read its change is
+     * made from) and has not written it yet. [script] sets how the key work's attest ends (by default a 503 on its
+     * challenge, a failure that may pass); [promoteFails]: the new key's pointer cannot be written. Both changes must
+     * stay: [signs] says whether identify's signature works (it then clears the record) or fails with an error that
+     * may pass (it then counts one more report). The current key failed to seal one report before and, unless
+     * [before] changes that state, never completed an attest.
+     */
+    private fun keyWorkRacesIdentify(
+        signs: Boolean,
+        at: Int = 2,
+        promoteFails: Boolean = false,
+        before: (AttestState) -> AttestState = { it },
+        script: () -> Unit = { server.challengeScript += { FakeServer.status(503, "unavailable") } },
+    ): Pair<AttestState, List<Throwable>> = runBlocking {
+        val raceKeys = RaceKeys(keys)
+        keys.generate(null)
+        keys.promote()
+        val thumbprint = keys.thumbprint()
+        val raceState = InterleavingState()
+        raceState.save(before(AttestState(signFailingKey = thumbprint, signFailures = 1, signFailingSince = env.now)))
+        script()
+        val e = engine(raceKeys, raceState)
+        val failures = ConcurrentLinkedQueue<Throwable>()
+        val identifies = mutableListOf<Thread>()
+        raceKeys.signFails = !signs
+        raceKeys.promoteFails = promoteFails
+        raceState.watched = Thread.currentThread()
+        // Read 1 decides the attest; read [at] is the one the key work's change is made from.
+        raceState.afterWatchedRead = { n ->
+            if (n == at) {
+                val t = identifyOnAnotherThread(e, failures)
+                identifies += t
+                awaitEndedOrWaiting(t) { raceState.lock.hasQueuedThread(it) }
+            }
+        }
+        e.prepare(needed = false)
+        raceState.watched = null
+        identifies.forEach(::awaitEnded)
+        settle()
+        assertEquals("identify ran during the key work's change", 1, identifies.size)
+        assertEquals("the key work tried its attest", 1, server.count("challenge") - server.count("report"))
+        raceState.load() to failures.toList()
+    }
+
+    /** identify's sign failure is counted on top of the record from before: [count] reports for the current key. */
+    private fun assertSignFailureKept(s: AttestState, failures: List<Throwable>, count: Int = 2) {
+        assertEquals(emptyList<Throwable>(), failures)
+        assertEquals("identify's sign failure is counted", count, s.signFailures)
+        assertEquals(keys.thumbprint(), s.signFailingKey)
+    }
+
+    @Test
+    fun aSignFailureCountedWhileTheKeyWorkCountsItsFailureIsNeverLost() {
+        val (s, failures) = keyWorkRacesIdentify(signs = false)
+        assertSignFailureKept(s, failures)
+        assertEquals("the key work's failure is counted", 1, s.failures)
+    }
+
+    @Test
+    fun aSignFailureCountedWhileTheKeyWorkCountsAKeystoreFailureIsNeverLost() {
+        val (s, failures) = keyWorkRacesIdentify(signs = false) { keys.failures += ProviderException("Failed to generate key pair") }
+        assertSignFailureKept(s, failures)
+        assertEquals("the Keystore failure is counted", 1, s.keystoreFailures)
+        assertTrue(s.attestUnavailable)
+    }
+
+    @Test
+    fun aSignFailureCountedWhileTheKeyWorkHonoursRetryAfterIsNeverLost() {
+        val (s, failures) = keyWorkRacesIdentify(signs = false) {
+            server.challengeScript += { FakeServer.status(429, "rate_limited", retryAfterMs = 30_000) }
+        }
+        assertSignFailureKept(s, failures)
+        assertEquals("Retry-After is kept", env.now + 30_000, s.retryAfterUntil)
+    }
+
+    @Test
+    fun aSignFailureCountedWhileTheKeyWorkBacksOffARefusedAttestIsNeverLost() {
+        val (s, failures) = keyWorkRacesIdentify(signs = false) { server.attestScript += { FakeServer.status(400, "attest_invalid") } }
+        assertSignFailureKept(s, failures)
+        assertEquals("the refusal's back-off is kept", env.now + Engine.DAY_MS, s.backoffUntil)
+    }
+
+    @Test
+    fun aSignFailureCountedWhileANewKeyCannotBeSavedIsNeverLost() {
+        // Reads: 1 decides the attest, 2 is the completed attest's, 3 the failed promotion's change. The current key stays.
+        val (s, failures) = keyWorkRacesIdentify(signs = false, at = 3, promoteFails = true) {}
+        assertSignFailureKept(s, failures)
+        assertTrue("the key that could not be saved is recorded", s.keyNotSaved)
+        assertEquals(1, s.failures)
+        assertNull(s.completedFor)
+    }
+
+    @Test
+    fun aSignFailureCountedWhileARejectedNewKeyIsDroppedIsNeverLost() {
+        // The current key's attest completed on an older build: an OS update tests it again, Touchque rejects the new
+        // key, and the current one stays. Reads: 1 decides the attest, 2 is the completed attest's, 3 its change.
+        val (s, failures) = keyWorkRacesIdentify(
+            signs = false,
+            at = 3,
+            before = { it.copy(completedFor = tagOf(keys.thumbprint()), completedBuild = "an older build") },
+        ) { server.attestScript += { FakeServer.ok("""{"attested":false,"reason":"software_key"}""") } }
+        assertSignFailureKept(s, failures)
+        assertEquals("the attest is recorded", env.buildId, s.completedBuild)
+        assertEquals(tagOf(keys.thumbprint()), s.completedFor)
+        assertEquals(env.now + Engine.DAY_MS, s.backoffUntil)
+    }
+
+    @Test
+    fun aSignFailureCountedWhileAnAttestedKeyReplacesTheCurrentOneIsNeverLost() {
+        // Reads: 1 decides the attest, 2 is the completed attest's, 3 the promotion's, 4 the answer's change. identify
+        // runs once the new key is the current one: its failure starts a record for that key.
+        val (s, failures) = keyWorkRacesIdentify(signs = false, at = 4) {}
+        assertSignFailureKept(s, failures, count = 1)
+        assertEquals("the new key is attested", tagOf(keys.thumbprint()), s.attestedFor)
+        assertEquals(tagOf(keys.thumbprint()), s.completedFor)
+    }
+
+    @Test
+    fun aGoodSignatureWhileTheKeyWorkCountsItsFailureClearsTheRecordForGood() {
+        val (s, failures) = keyWorkRacesIdentify(signs = true)
+        assertEquals(emptyList<Throwable>(), failures)
+        assertEquals("the key work's failure is counted", 1, s.failures)
+        assertNull("a good signature clears the record", s.signFailingKey)
+        assertEquals(0, s.signFailures)
+        assertEquals(0L, s.signFailingSince)
+    }
+
+    @Test
+    fun keystoreASignFailureCountedWhileAnAttestCompletesIsNeverLostInTheStateFile() = runBlocking {
+        // The real state file: an attest that completes (here the new key is rejected and dropped) while identify, on
+        // another thread, counts a sign failure of the current key in the same file. identify runs while the new key
+        // is dropped: after the attest read the state, before it records the answer. Its record must stay, so the
+        // answer is written onto the state as it is then, never onto the one read before.
+        val fileState = FileStateStore(lazy { File(tmp.root, "state") })
+        val raceKeys = RaceKeys(keys)
+        server.attestScript += { FakeServer.ok("""{"attested":false,"reason":"software_key"}""") }
+        val e = engine(raceKeys, fileState)
+        e.prepare(needed = false)
+        val first = keys.thumbprint()
+        fileState.update { it.copy(signFailingKey = first, signFailures = 1, signFailingSince = env.now) }
+        env.now += Engine.DAY_MS + 1
+        server.attestScript += { FakeServer.ok("""{"attested":false,"reason":"software_key"}""") }
+        val failures = ConcurrentLinkedQueue<Throwable>()
+        val identifies = mutableListOf<Thread>()
+        raceKeys.signFails = true
+        raceKeys.beforeDiscard = {
+            raceKeys.beforeDiscard = {}
+            val t = identifyOnAnotherThread(e, failures)
+            identifies += t
+            awaitEndedOrWaiting(t, ::waitsForTheStateFile)
+        }
+        e.prepare(needed = true)
+        identifies.forEach(::awaitEnded)
+        settle()
+        assertEquals(emptyList<Throwable>(), failures.toList())
+        assertEquals("identify ran while the attest completed", 1, identifies.size)
+        assertEquals(2, server.count("attest"))
+        assertEquals("the known key stays", first, keys.thumbprint())
+        val s = fileState.load()
+        assertEquals("the attest's answer is kept", tagOf(first), s.completedFor)
+        assertEquals(env.now + Engine.DAY_MS, s.backoffUntil)
+        assertEquals("identify's sign failure is kept", 2, s.signFailures)
+        assertEquals(first, s.signFailingKey)
+    }
+
+    @Test
+    fun aGoodSignatureClearsASignFailureAnotherIdentifyCountedAfterItReadTheState() = runBlocking {
+        // Two identify calls at once: this one reads the state (no record), another one counts a sign failure of the
+        // same key, then this one signs. The good signature comes last: the record is cleared.
+        val raceKeys = RaceKeys(keys)
+        keys.generate(null)
+        keys.promote()
+        val t = tagOf(keys.thumbprint())
+        val inner = MemoryStateStore(AttestState(attestedFor = t, completedFor = t, completedBuild = env.buildId))
+        val raceState = InterleavingState(inner)
+        val e = engine(raceKeys, raceState)
+        e.prepare(needed = false)
+        assertEquals("the key is attested: no key work", 0, server.requests.size)
+        val failures = ConcurrentLinkedQueue<Throwable>()
+        raceState.watched = Thread.currentThread()
+        // Read 1 is this identify's, before it signs.
+        raceState.afterWatchedRead = { n ->
+            if (n == 1) {
+                raceKeys.signFails = true
+                awaitEnded(identifyOnAnotherThread(e, failures))
+                raceKeys.signFails = false
+                assertEquals("the other identify counted its sign failure", 1, inner.load().signFailures)
+            }
+        }
+        e.identify("sign_in", 600_000)
+        raceState.watched = null
+        settle()
+        assertEquals(emptyList<Throwable>(), failures.toList())
+        assertEquals(2, server.count("report"))
+        assertNotNull("this identify's report is sealed", lastReport().second)
+        val s = raceState.load()
+        assertNull("the good signature clears the record", s.signFailingKey)
+        assertEquals(0, s.signFailures)
+        assertEquals(0L, s.signFailingSince)
+    }
+
+    @Test
+    fun aRejectedNewKeyIsRecordedWhenTheStateFileCannotBeReadAgainForTheWrite() = runBlocking {
+        // An attest of a new key that Touchque rejects: the attest read the state, then the read for its write fails
+        // (too many open files). The answer is recorded all the same (onto the state the attest read, as 1.0.1 did),
+        // so the next start does not attest again.
+        val files = FaultyPointerFiles()
+        val fileState = FileStateStore(lazy { File(tmp.root, "state") }, files)
+        val raceKeys = RaceKeys(keys)
+        server.attestScript += { FakeServer.ok("""{"attested":false,"reason":"software_key"}""") }
+        engine(raceKeys, fileState).prepare(needed = false)
+        val first = keys.thumbprint()
+        env.now += Engine.DAY_MS + 1
+        env.buildId = "google/husky/husky:15/BP1A.250305.019/13003188:user/release-keys|2025-03-05"
+        server.attestScript += { FakeServer.ok("""{"attested":false,"reason":"software_key"}""") }
+        raceKeys.beforeDiscard = {
+            raceKeys.beforeDiscard = {}
+            files.faults.fail("read", times = 1)
+        }
+        engine(raceKeys, fileState).prepare(needed = false)
+        assertEquals(2, server.count("attest"))
+        assertEquals("the known key stays", first, keys.thumbprint())
+        val s = fileState.load()
+        assertEquals("the OS update's attest is recorded", env.buildId, s.completedBuild)
+        assertEquals(env.now + Engine.DAY_MS, s.backoffUntil)
+        assertEquals(tagOf(first), s.completedFor)
+        engine(raceKeys, fileState).prepare(needed = false)
+        assertEquals("no attest again", 2, server.count("attest"))
+    }
+
+    @Test
+    fun aFirstKeysAttestIsRecordedWhenTheStateFileCannotBeReadAgainForTheWrite() = runBlocking {
+        // Reads: 1 decides the attest, 2 is the first key's promotion, 3 the completed attest's; the 4th, for the
+        // answer's write, fails. The answer is recorded all the same (onto the state read 3 gave, as 1.0.1 did).
+        val files = FaultyPointerFiles()
+        val fileState = FileStateStore(lazy { File(tmp.root, "state") }, files)
+        files.faults.fail("read", times = 1, after = 3)
+        engine(keys, fileState).prepare(needed = false)
+        assertEquals(1, server.count("attest"))
+        assertEquals(4, files.faults.calls["read"])
+        val s = fileState.load()
+        assertEquals("the attested key is recorded", tagOf(keys.thumbprint()), s.attestedFor)
+        assertEquals(tagOf(keys.thumbprint()), s.completedFor)
     }
 
     /**

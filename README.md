@@ -18,7 +18,7 @@ trusted result: the visitor, how sure Touchque is, and the risk signals.
 ```kotlin
 // settings.gradle.kts: mavenCentral() in dependencyResolutionManagement.repositories
 dependencies {
-    implementation("com.touchque:touchque-device-risk-android:1.0.1")
+    implementation("com.touchque:touchque-device-risk-android:1.0.2")
 }
 ```
 

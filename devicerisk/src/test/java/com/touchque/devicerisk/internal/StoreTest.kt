@@ -9,6 +9,9 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.io.IOException
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 /** The attest state file: written durably, and a file that cannot be read is an error, not an empty state. */
 class StoreTest {
@@ -85,5 +88,91 @@ class StoreTest {
         }
         assertEquals(5, store.load().failures)
         assertTrue(store.load().attestUnsupported)
+    }
+
+    @Test
+    fun tryUpdateThrowsOnAStateItCannotReadAndSwallowsAFailedWrite() {
+        store.save(full)
+        files.faults.fail("read", times = 1)
+        try {
+            store.tryUpdate { AttestState() }
+            fail("a best-effort update never writes over a state it could not read")
+        } catch (e: IOException) {
+        }
+        assertEquals(full, store.load())
+        // A failed write is swallowed, as save does; update (identify's) throws it.
+        files.faults.fail("write", times = 1)
+        store.tryUpdate { it.copy(failures = 9) }
+        assertEquals(full, store.load())
+        files.faults.fail("replace", times = 1)
+        try {
+            store.update { it.copy(failures = 9) }
+            fail("update reports a failed write")
+        } catch (e: IOException) {
+        }
+        assertEquals(full, store.load())
+        store.tryUpdate { it.copy(failures = 9) }
+        assertEquals(full.copy(failures = 9), store.load())
+    }
+
+    @Test
+    fun tryUpdateMakesTheChangeToTheStateReadBeforeWhenTheStateCannotBeReadAgain() {
+        store.save(full)
+        val before = store.load()
+        files.faults.fail("read", times = 1)
+        store.tryUpdate(before) { it.copy(failures = it.failures + 1) }
+        assertEquals(full.copy(failures = full.failures + 1), store.load())
+        // A read that works: the change is made to the state as it is now, not to the one read before.
+        store.update { it.copy(signFailures = 9) }
+        store.tryUpdate(before) { it.copy(retryAt = 8) }
+        assertEquals(full.copy(failures = full.failures + 1, signFailures = 9, retryAt = 8), store.load())
+        // A failed write is still swallowed.
+        files.faults.fail("read", times = 1)
+        files.faults.fail("write", times = 1)
+        store.tryUpdate(before) { AttestState() }
+        assertEquals(full.copy(failures = full.failures + 1, signFailures = 9, retryAt = 8), store.load())
+    }
+
+    @Test
+    fun tryUpdateWritesNothingWhenNothingChanges() {
+        store.save(full)
+        files.ops.clear()
+        store.tryUpdate { it.copy() }
+        assertEquals(emptyList<String>(), files.ops)
+    }
+
+    /** [thread] waits for the store's lock (its top frame is in FileStateStore, not another monitor). */
+    private fun waitsForTheStore(thread: Thread) =
+        thread.state == Thread.State.BLOCKED && thread.stackTrace.firstOrNull()?.className?.startsWith(FileStateStore::class.java.name) == true
+
+    @Test
+    fun anUpdateFromAnotherThreadWaitsForABestEffortUpdateAndBothStay() {
+        store.save(full)
+        val other = AtomicReference<Thread>()
+        val failures = ConcurrentLinkedQueue<Throwable>()
+        store.tryUpdate { s ->
+            // While this change runs (the lock held), another thread's update can only wait for it.
+            val t = Thread {
+                try {
+                    store.update { it.copy(signFailures = it.signFailures + 1) }
+                } catch (e: Throwable) {
+                    failures += e
+                }
+            }
+            other.set(t)
+            t.start()
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60)
+            while (t.isAlive && !waitsForTheStore(t)) {
+                if (System.nanoTime() - deadline > 0) throw AssertionError("the other update neither ended nor waited: ${t.stackTrace.toList()}")
+                Thread.yield()
+            }
+            assertTrue("the other update waits for the lock", t.isAlive)
+            s.copy(failures = s.failures + 1)
+        }
+        other.get().join()
+        assertEquals(emptyList<Throwable>(), failures.toList())
+        val s = store.load()
+        assertEquals(full.failures + 1, s.failures)
+        assertEquals(full.signFailures + 1, s.signFailures)
     }
 }

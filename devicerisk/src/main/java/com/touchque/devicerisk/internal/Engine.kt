@@ -60,6 +60,16 @@ internal data class EngineIdentification(val requestId: String, val visitorId: S
  * started finishes first). A key that exists is ready at once all the same:
  * identify never waits for another engine's attest. The SDK is meant for one
  * process.
+ *
+ * identify runs outside that lock and records sign failures in the same attest
+ * state, so every change of the state is one atomic [StateStore.update] or
+ * [StateStore.tryUpdate] (never a load and a later save), decided on the
+ * state it is given: the key work's changes are best effort
+ * ([StateStore.tryUpdate]: a failed write is swallowed), identify counts a
+ * sign failure with [StateStore.update] and resets the record after a good
+ * signature with [StateStore.tryUpdate] (nothing written without one). Lock
+ * order: [KEY_WORK], then the Keystore's lock, then the state store's lock;
+ * a state change never calls the Keystore or the network and never suspends.
  */
 internal class Engine(
     val siteKey: String,
@@ -158,19 +168,21 @@ internal class Engine(
      * The key [KeyBackend.generate] made becomes the current one. When it
      * cannot (its pointer cannot be written), it is dropped, the current key
      * (if any) stays, and the next try waits on the back-off: false.
+     * [readBefore]: see [StateStore.tryUpdate].
      */
-    private fun promoteNew(): Boolean {
+    private fun promoteNew(readBefore: AttestState? = null): Boolean {
         try {
             keys.promote()
         } catch (e: Exception) {
             discardNew()
-            val s = state.load()
-            val n = s.failures + 1
-            state.save(s.copy(failures = n, retryAt = env.nowMs() + backoff(n), keyNotSaved = true))
+            val now = env.nowMs()
+            state.tryUpdate(readBefore) { s ->
+                val n = s.failures + 1
+                s.copy(failures = n, retryAt = now + backoff(n), keyNotSaved = true)
+            }
             return false
         }
-        val s = state.load()
-        if (s.keyNotSaved) state.save(s.copy(keyNotSaved = false))
+        state.tryUpdate(readBefore) { s -> if (s.keyNotSaved) s.copy(keyNotSaved = false) else s }
         return true
     }
 
@@ -230,7 +242,10 @@ internal class Engine(
                     e.status == 429 -> retryAfter(e)
                     (e.code == "attest_unchallenged" || e.status >= 500) && !last -> continue
                     e.code == "attest_unchallenged" || e.status >= 500 -> mayPass()
-                    else -> state.save(state.load().copy(backoffUntil = env.nowMs() + DAY_MS))
+                    else -> {
+                        val until = env.nowMs() + DAY_MS
+                        state.tryUpdate { it.copy(backoffUntil = until) }
+                    }
                 }
                 return
             }
@@ -242,8 +257,13 @@ internal class Engine(
     /** An attest that completed (HTTP 200): keep or replace the key, and remember the answer. */
     private fun completed(generated: GeneratedKey, answer: AttestAnswer, promoted: Boolean, currentCompleted: Boolean) {
         val now = env.nowMs()
-        val s = state.load()
-        val cleared = s.copy(
+        val build = env.buildId
+        // A state that cannot be read throws here, before any key is dropped or promoted. Each change below is made to
+        // the state as it is at its write; when the state cannot be read again there, to this one, so the answer is
+        // still recorded (as 1.0.1 did for completed()'s own writes; 1.0.1 dropped the answer when promoteNew could
+        // not read the state again).
+        val read = state.load()
+        fun cleared(s: AttestState) = s.copy(
             retryAt = 0, failures = 0, keystoreFailures = 0, attestUnavailable = false, keyNotSaved = false,
             attestUnsupported = false, unsupportedBuild = null, unsupportedUntil = 0,
             backoffUntil = if (answer.attested) 0 else now + DAY_MS,
@@ -252,37 +272,41 @@ internal class Engine(
         if (!replace) {
             // Touchque rejected the new key: the current one, which it already knows, stays.
             discardNew()
-            state.save(cleared.copy(completedBuild = env.buildId))
+            state.tryUpdate(read) { cleared(it).copy(completedBuild = build) }
             return
         }
         // The answer is about the new key: it counts only once that key is the current one.
-        if (!promoted && !promoteNew()) return
+        if (!promoted && !promoteNew(read)) return
         val t = tag(generated.jwk)
-        state.save(cleared.copy(attestedFor = if (answer.attested) t else null, completedFor = t, completedBuild = env.buildId))
+        state.tryUpdate(read) { cleared(it).copy(attestedFor = if (answer.attested) t else null, completedFor = t, completedBuild = build) }
     }
 
     /** A failure that may pass: the next start tries again, then 1 hour doubling to 1 day. */
     private fun mayPass() {
-        val s = state.load()
-        val n = s.failures + 1
-        state.save(s.copy(failures = n, retryAt = env.nowMs() + backoff(n)))
+        val now = env.nowMs()
+        state.tryUpdate { s ->
+            val n = s.failures + 1
+            s.copy(failures = n, retryAt = now + backoff(n))
+        }
     }
 
     /** The Keystore could not make an attested key ([failure] null: it made one without a usable chain). */
     private fun keystoreFailed(failure: Exception?) {
         val transient = failure != null && runCatching { keys.isTransient(failure) }.getOrDefault(false)
         val now = env.nowMs()
-        val s = state.load().copy(attestUnavailable = true)
-        if (transient) {
-            val n = s.failures + 1
-            state.save(s.copy(failures = n, retryAt = now + backoff(n)))
-            return
-        }
-        val n = s.keystoreFailures + 1
-        if (s.attestUnsupported || n >= UNSUPPORTED_AFTER) {
-            state.save(s.copy(attestUnsupported = true, unsupportedBuild = env.buildId, unsupportedUntil = now + WEEK_MS, keystoreFailures = 0))
-        } else {
-            state.save(s.copy(keystoreFailures = n, retryAt = now + backoff(n)))
+        val build = env.buildId
+        state.tryUpdate { loaded ->
+            val s = loaded.copy(attestUnavailable = true)
+            if (transient) {
+                val n = s.failures + 1
+                return@tryUpdate s.copy(failures = n, retryAt = now + backoff(n))
+            }
+            val n = s.keystoreFailures + 1
+            if (s.attestUnsupported || n >= UNSUPPORTED_AFTER) {
+                s.copy(attestUnsupported = true, unsupportedBuild = build, unsupportedUntil = now + WEEK_MS, keystoreFailures = 0)
+            } else {
+                s.copy(keystoreFailures = n, retryAt = now + backoff(n))
+            }
         }
     }
 
@@ -297,7 +321,8 @@ internal class Engine(
     }
 
     private fun retryAfter(e: ApiStatusException) {
-        state.save(state.load().copy(retryAfterUntil = env.nowMs() + (e.retryAfterMs ?: DEFAULT_RETRY_AFTER_MS)))
+        val until = env.nowMs() + (e.retryAfterMs ?: DEFAULT_RETRY_AFTER_MS)
+        state.tryUpdate { it.copy(retryAfterUntil = until) }
     }
 
     /** What the server accepts for certChain: 2 to 6 entries, each at most 4096 characters, 14000 in all. */
@@ -425,7 +450,10 @@ internal class Engine(
             if (sig != null) {
                 signed = sig
                 bodyText = text
-                if (s.signFailingKey != null) runCatching { state.update { it.copy(signFailingKey = null, signFailures = 0, signFailingSince = 0) } }
+                // Decided on the state as it is now: another identify may have counted a failure since [s] was read.
+                runCatching {
+                    state.tryUpdate { if (it.signFailingKey != null) it.copy(signFailingKey = null, signFailures = 0, signFailingSince = 0) else it }
+                }
                 break
             }
             if (repaired) break

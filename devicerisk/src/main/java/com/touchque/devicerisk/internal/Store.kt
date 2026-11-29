@@ -49,14 +49,54 @@ internal data class AttestState(
     fun knownKeys(): Set<String> = setOfNotNull(attestedFor, completedFor).map { it.substringBefore('|') }.toSet()
 }
 
+/**
+ * The attest state, read and written by the key work (warm-up, attest, repair) and by identify (the sign-failure
+ * record) on different threads at the same time.
+ *
+ * Every change of the state is one [update] or [tryUpdate]: the read, the change and the write in one step under
+ * the store's lock (one lock for the whole process), so no change is lost to another one made between a read and a
+ * write. A [load] followed by a [save] of a changed copy is never used to change the state, and whether to change it
+ * is decided inside the change, on the state it is given, not on one read before.
+ *
+ * The change runs while the lock is held: it only computes the new state from the one it is given. It never
+ * suspends and never calls the Keystore, the network or the store; what it needs (the time, the build) is read
+ * before.
+ *
+ * Errors (as released):
+ * - a state that cannot be read throws, in [load], [update] and [tryUpdate] alike: nothing is decided or written
+ *   on a guess. The one exception is a [tryUpdate] given the state the key work read just before and decided on:
+ *   the change is then made to that state (see [tryUpdate]);
+ * - a failed write throws from [update] (identify's sign-failure count, which identify ignores);
+ * - a failed write is swallowed by [save] and [tryUpdate] (the key work's best-effort writes and identify's reset of
+ *   the record: the old state stays on the disk and the decision in memory goes on).
+ *
+ * Lock order (never taken the other way round): Engine's key work lock, then KeystoreSealKey's lock, then this
+ * store's lock. KeystoreSealKey reads the state under its lock (the keys Touchque knows); nothing calls the Keystore
+ * or waits for the key work lock while this store's lock is held.
+ */
 internal interface StateStore {
     /** The saved state, or AttestState() when nothing was saved yet. Throws when the state cannot be read. */
     fun load(): AttestState
 
+    /** Writes [state] as it is, best effort (a failed write is swallowed). Not for a change of a state read before: see [tryUpdate]. */
     fun save(state: AttestState)
 
-    /** Loads, changes and saves the state in one step (no other load or save in between). */
+    /**
+     * Loads, changes and saves the state in one step (no other change in between). Throws when the state cannot be
+     * read or written.
+     */
     fun update(change: (AttestState) -> AttestState)
+
+    /**
+     * Loads, changes and saves the state in one step (no other change in between), best effort: swallows a failed
+     * write (as [save]) and writes nothing when [change] gives back an equal state. A state that cannot be read
+     * throws (as [load]), unless [readBefore] is given: the state the caller read with [load] just before and
+     * decided on (an attest that completed). [change] is then made to [readBefore] and written: the answer is
+     * recorded, and only on this error can a change made since [readBefore] was read be lost. For completed()'s own
+     * two writes this is what 1.0.1 did; where 1.0.1 read the state again in promoteNew and threw on a failed read,
+     * the answer is now recorded instead.
+     */
+    fun tryUpdate(readBefore: AttestState? = null, change: (AttestState) -> AttestState)
 }
 
 internal class MemoryStateStore(private var state: AttestState = AttestState()) : StateStore {
@@ -70,6 +110,11 @@ internal class MemoryStateStore(private var state: AttestState = AttestState()) 
 
     @Synchronized
     override fun update(change: (AttestState) -> AttestState) {
+        state = change(state)
+    }
+
+    @Synchronized
+    override fun tryUpdate(readBefore: AttestState?, change: (AttestState) -> AttestState) {
         state = change(state)
     }
 }
@@ -104,6 +149,16 @@ internal class FileStateStore(
 
     override fun update(change: (AttestState) -> AttestState): Unit = synchronized(LOCK) {
         write(change(read()))
+    }
+
+    override fun tryUpdate(readBefore: AttestState?, change: (AttestState) -> AttestState): Unit = synchronized(LOCK) {
+        val old = try {
+            read()
+        } catch (e: Exception) {
+            readBefore ?: throw e
+        }
+        val new = change(old)
+        if (new != old) runCatching { write(new) }
     }
 
     private fun read(): AttestState {
